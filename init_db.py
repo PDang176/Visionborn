@@ -2,6 +2,8 @@ from pathlib import Path
 import json
 
 import sqlite3
+import subprocess
+import sys
 
 # 1. Load the JSON data
 json_path = Path("json") / "allCards.json"
@@ -23,6 +25,7 @@ try:
         CREATE TABLE cards (
             full_identifier TEXT PRIMARY KEY,
             name TEXT NOT NULL,
+            simple_name TEXT,
             version TEXT,
             type TEXT,
             set_code TEXT,
@@ -33,9 +36,13 @@ try:
             willpower INTEGER,
             lore INTEGER,
             subtypes TEXT,  -- JSON array of strings
-            abilities TEXT  -- JSON array of ability objects
+            abilities TEXT, -- JSON array of ability objects
+            image_url TEXT, -- thumbnail image URL
+            image TEXT      -- local thumbnail path, filled by download_images.py
         )
     """)
+
+    cursor.execute("CREATE INDEX idx_cards_simple_name ON cards(simple_name)")
 
     # --- DATA PARSING & PREPARATION ---
     cards_data = []
@@ -44,6 +51,7 @@ try:
         cards_data.append((
             card.get("fullIdentifier"),
             card.get("name"),
+            card.get("simpleName"),
             card.get("version"),
             card.get("type"),
             card.get("setCode"),
@@ -55,6 +63,7 @@ try:
             card.get("lore"),
             json.dumps(card.get("subtypes", []), ensure_ascii=False),
             json.dumps(card.get("abilities", []), ensure_ascii=False),
+            (card.get("images") or {}).get("thumbnail"),
         ))
 
     # --- SQL BATCH EXECUTION ---
@@ -62,9 +71,9 @@ try:
     # (e.g. regional name variants like Moana/Vaiana)
     cursor.executemany("""
         INSERT OR IGNORE INTO cards
-        (full_identifier, name, version, type, set_code, number, rarity, inkwell,
-         strength, willpower, lore, subtypes, abilities)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (full_identifier, name, simple_name, version, type, set_code, number, rarity, inkwell,
+         strength, willpower, lore, subtypes, abilities, image_url)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, cards_data)
 
     conn.commit()
@@ -78,3 +87,6 @@ except sqlite3.Error as e:
     conn.rollback()
 finally:
     conn.close()
+
+# 3. Download the thumbnails and record their local paths
+subprocess.run([sys.executable, str(Path(__file__).with_name("download_images.py"))], check=True)
