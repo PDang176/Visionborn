@@ -36,7 +36,8 @@ try:
             willpower INTEGER,
             lore INTEGER,
             subtypes TEXT,  -- JSON array of strings
-            abilities TEXT, -- JSON array of ability objects
+            abilities TEXT, -- JSON array of strings (fullTextSections)
+            flavor_text TEXT,
             image_url TEXT, -- thumbnail image URL
             image TEXT      -- local thumbnail path, filled by download_images.py
         )
@@ -62,7 +63,10 @@ try:
             card.get("willpower"),
             card.get("lore"),
             json.dumps(card.get("subtypes", []), ensure_ascii=False),
-            json.dumps(card.get("abilities", []), ensure_ascii=False),
+            # One line per ability: drop the line breaks from the printed card layout
+            json.dumps([s.replace("\n", " ") for s in card.get("fullTextSections") or []],
+                       ensure_ascii=False),
+            (card.get("flavorText") or "").replace("\n", " ") or None,
             (card.get("images") or {}).get("thumbnail"),
         ))
 
@@ -72,8 +76,8 @@ try:
     cursor.executemany("""
         INSERT OR IGNORE INTO cards
         (full_identifier, name, simple_name, version, type, set_code, number, rarity, inkwell,
-         strength, willpower, lore, subtypes, abilities, image_url)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         strength, willpower, lore, subtypes, abilities, flavor_text, image_url)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, cards_data)
 
     conn.commit()
