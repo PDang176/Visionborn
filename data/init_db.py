@@ -5,8 +5,11 @@ import sqlite3
 import subprocess
 import sys
 
+DATA_DIR = Path(__file__).resolve().parent
+ROOT_DIR = DATA_DIR.parent
+
 # 1. Load the JSON data
-json_path = Path("json") / "allCards.json"
+json_path = ROOT_DIR / "json" / "allCards.json"
 
 with open(json_path, "r", encoding="utf-8") as file:
     payload = json.load(file)
@@ -14,7 +17,7 @@ with open(json_path, "r", encoding="utf-8") as file:
     cards_list = payload.get("cards", [])
 
 # 2. Connect to SQLite
-conn = sqlite3.connect("lorcana_cards.db")
+conn = sqlite3.connect(DATA_DIR / "lorcana_cards.db")
 cursor = conn.cursor()
 
 try:
@@ -93,4 +96,4 @@ finally:
     conn.close()
 
 # 3. Download the thumbnails and record their local paths
-subprocess.run([sys.executable, str(Path(__file__).with_name("download_images.py"))], check=True)
+subprocess.run([sys.executable, str(DATA_DIR / "download_images.py")], check=True)

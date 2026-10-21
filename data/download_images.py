@@ -4,14 +4,16 @@ from urllib.parse import urlparse
 import sqlite3
 import urllib.request
 
-DB_PATH = "lorcana_cards.db"
-IMAGES_DIR = Path("images")
+DATA_DIR = Path(__file__).resolve().parent
+ROOT_DIR = DATA_DIR.parent
+DB_PATH = DATA_DIR / "lorcana_cards.db"
+IMAGES_DIR = ROOT_DIR / "images"
 # The image host rejects urllib's default User-Agent with 403
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 
 
 def local_path(url):
-    # https://host/images/en/set1/1_<hash>.jpg -> images/set1/1_<hash>.jpg
+    # https://host/images/en/set1/1_<hash>.jpg -> <root>/images/set1/1_<hash>.jpg
     parts = urlparse(url).path.split("/")
     return IMAGES_DIR / parts[-2] / parts[-1]
 
@@ -45,9 +47,10 @@ def main():
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = {url: (path, status) for url, path, status in pool.map(download, urls)}
 
+        # Store paths relative to the project root (images/set1/...) so the db stays portable
         conn.executemany(
             "UPDATE cards SET image = ? WHERE full_identifier = ?",
-            [(results[url][0].as_posix(), fid) for fid, url in rows if results[url][0]],
+            [(results[url][0].relative_to(ROOT_DIR).as_posix(), fid) for fid, url in rows if results[url][0]],
         )
         conn.commit()
 

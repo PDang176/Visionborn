@@ -2,13 +2,15 @@ import os
 import sqlite3
 import sys
 import textwrap
+from pathlib import Path
 
 import cv2
 import numpy as np
 
 sys.stdout.reconfigure(encoding="utf-8")  # identifiers contain "Â·"
 
-DB_PATH = "lorcana_cards.db"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = ROOT_DIR / "data" / "lorcana_cards.db"
 SAMPLE_SIZE = 5
 
 
@@ -18,7 +20,8 @@ tiles = []  # (lookup label, image path)
 
 def make_tile(label, path):
     canvas = np.zeros((TILE_H + LABEL_H, TILE_W, 3), np.uint8)
-    img = cv2.imread(path) if path else None
+    # Image paths in the db are relative to the project root
+    img = cv2.imread(str(ROOT_DIR / path)) if path else None
     if img is None:
         cv2.putText(canvas, "image missing", (10, TILE_H // 2),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 1)
