@@ -1,2 +1,76 @@
+# ==============================================================================
+# 1. ELECTRON & VITE BUILD ARTIFACTS
+# ==============================================================================
+# Electron Forge build and package distribution outputs
+client/out/
+client/dist/
+
+# Vite default compilation cache directory
+client/.vite/
+
+# TypeScript incremental build cache profiles
+*.tsbuildinfo
+
+# Node package dependencies
 node_modules/
+
+# ==============================================================================
+# 2. PYTHON CV SERVER & ENVIRONMENT
+# ==============================================================================
+# Local Python virtual environments
 .venv/
+
+# Byte-compiled Python bytecode execution caches
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Python test, lint, and type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Python package installer distributions & shared libraries
+server/build/
+server/dist/
+server/eggs/
+*.egg-info/
+*.egg
+
+# Jupyter Notebook checkpoints (if used for modeling/testing)
+.ipynb_checkpoints
+
+# ==============================================================================
+# 3. SECURE CREDENTIALS & LOCAL DATA
+# ==============================================================================
+# Local runtime environment settings (never push server ports or API tokens)
+.env
+.env.*
+!.env.example
+
+# SQLite databases, rebuilt locally by server/data/init_db.py
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# ==============================================================================
+# 4. SYSTEM NOISE & DEV TOOL LOGS
+# ==============================================================================
+# Diagnostic logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+
+# Editor and personal tool settings
+.idea/
+.vscode/
+.claude/settings.local.json
+
+# Operating system desktop metadata trackers
+.DS_Store
+Desktop.ini
