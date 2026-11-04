@@ -1,0 +1,12 @@
+{
+  "name": "visionborn",
+  "private": true,
+  "scripts": {
+    "setup": "npm --prefix client install && npm run setup:server",
+    "setup:server": "python -m venv server/.venv && server\\.venv\\Scripts\\python -m pip install -r server/requirements.txt",
+    "client": "npm --prefix client start",
+    "lint": "npm --prefix client run lint",
+    "lint:fix": "npm --prefix client run lint:fix",
+    "typecheck": "npm --prefix client run typecheck"
+  }
+}
