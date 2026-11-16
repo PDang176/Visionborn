@@ -1,0 +1,30 @@
+# Canonical data & SQLite database
+database:
+  raw_catalog_json: "data/allCards.json"
+  sqlite_path: "data/lorcana_cards.db"
+  reference_images_dir: "data/images"
+
+# Precomputed lookup indices
+indices:
+  phash: "data/indices/phash_table.npz"
+  sift_orb: "data/indices/sift_orb.pkl"
+  dinov3: "data/indices/dinov3.faiss"
+  radio: "data/indices/radio.faiss"
+
+# Local predownloaded model weights
+models:
+  yolo_obb_weights: "models/yolo_obb_best.pt"
+  rapidocr:
+    det_model_path: "models/det.onnx"
+    cls_model_path: "models/cls.onnx"
+    rec_model_path: "models/rec.onnx"
+  dinov3_dir: "models/dinov3"
+  radio_dir: "models/radio"
+
+# Evaluation datasets & output logs
+evaluation:
+  usb_captures_dir: "data/eval_captures/usb_webcam_1080p"
+  iphone_captures_dir: "data/eval_captures/iphone_16"
+  raw_logs_dir: "results/raw_logs"
+  summary_tables_dir: "results/summary_tables"
+  figures_dir: "results/figures"

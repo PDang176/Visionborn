@@ -34,7 +34,7 @@ eggs/
 .env.*
 !.env.example
 
-# SQLite databases, rebuilt locally by data/init_db.py
+# SQLite databases, rebuilt locally by scripts/01_ingest_catalog.py
 *.sqlite
 *.sqlite3
 *.db
@@ -42,8 +42,17 @@ eggs/
 *.db-shm
 *.db-wal
 
-# Downloaded card images (data/download_images.py)
-/images/
+# Datasets & lookup artifacts. data/allCards.json (the catalog source) stays tracked;
+# everything else in data/ is downloaded, generated or recorded locally.
+/data/*
+!/data/allCards.json
+
+# Model weights. The RapidOCR .onnx models stay tracked; trained weights do not.
+/models/*
+!/models/*.onnx
+
+# Benchmark outputs (scripts/04_run_benchmark.py, scripts/05_generate_plots.py)
+/results/
 
 # ==============================================================================
 # 3. SYSTEM NOISE & DEV TOOL LOGS

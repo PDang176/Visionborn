@@ -1,3 +1,4 @@
+import argparse
 import math
 import os
 import sys
@@ -9,20 +10,19 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from processors.card_processor import CardProcessor
-from processors.image_processor import ImageProcessor
-from processors.rapidocr_processor import RapidOCRProcessor
+from src.localization.classical import ImageProcessor
+from src.identification.ocr import CardProcessor, RapidOCRProcessor
+from src.utils import config
 
+DEVICES = config.load("camera")["devices"]
 MAX_CAMERAS = 10  # camera indexes to probe
 # DirectShow opens (and fails on missing) cameras much faster than the default backend on Windows
 CAMERA_BACKEND = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
 OCR_INTERVAL = 1.0  # seconds between OCR passes; OCR is far slower than edge detection
 # CPU cores the OCR process may use, leaving the rest for the video loop
 OCR_THREADS = max(1, (os.cpu_count() or 2) // 2)
-FRAME_W, FRAME_H = 1920, 1080  # requested camera resolution; the camera may pick the nearest it has
 DETECT_W = 960  # width edge detection searches at; finds the same cards ~3x faster than 1080p
 MATCH_RADIUS = 150  # px (full resolution) a card can move between OCR passes and keep its label
 DISPLAY_W = 960  # width of the card detection video
@@ -42,7 +42,6 @@ _worker = {}
 
 
 def _init_worker():
-    _worker["images"] = ImageProcessor()
     _worker["ocr"] = RapidOCRProcessor(threads=OCR_THREADS)
     _worker["cards"] = CardProcessor()
 
@@ -52,11 +51,11 @@ def _label_cards(card_imgs):
 
 
 def _label(card_img):
-    images, ocr, cards = _worker["images"], _worker["ocr"], _worker["cards"]
+    ocr, cards = _worker["ocr"], _worker["cards"]
     # The camera can't tell a location from an exerted card yet, so read every card as upright
-    _, query = ocr.extract_name(images.crop_name(card_img))
+    _, query = ocr.extract_name(ocr.crop_name(card_img))
     name_card, _, name_ok, _ = cards.classify(query)
-    id_card, _, id_ok, _ = cards.classify_id(ocr.extract_id(images.crop_id(card_img)))
+    id_card, _, id_ok, _ = cards.classify_id(ocr.extract_id(ocr.crop_id(card_img)))
     if name_card and id_card and name_card["id"] == id_card["id"]:
         return CardProcessor.title(name_card)
     # The two reads disagree, so trust whichever is confident; a short id misread can land on
@@ -146,13 +145,13 @@ def fit(img, width, height):
     return canvas
 
 
-def crop_panel(images, labeler, detected, height):
+def crop_panel(labeler, detected, height):
     """One row per detected card: the warped card, then the name and id crops sent to OCR."""
     rows = []
     for i, (card_img, x, y) in enumerate(detected, 1):
         row = np.hstack([fit(card_img, CARD_W, ROW_H),
-                         fit(images.crop_name(card_img), NAME_W, ROW_H),
-                         fit(images.crop_id(card_img), ID_W, ROW_H)])
+                         fit(RapidOCRProcessor.crop_name(card_img), NAME_W, ROW_H),
+                         fit(RapidOCRProcessor.crop_id(card_img), ID_W, ROW_H)])
         label = f"#{i} {labeler.label_at(x, y) or 'Reading...'}"
         cv2.putText(row, label, (CARD_W + 6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
         cv2.line(row, (0, ROW_H - 1), (row.shape[1], ROW_H - 1), (90, 90, 90), 1)
@@ -251,19 +250,36 @@ def choose_camera():
         print(f"Please enter a number from 1 to {len(cameras)}.")
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Live card detection & OCR from a camera.")
+    parser.add_argument("--device", choices=list(DEVICES), default=next(iter(DEVICES)),
+                        help="capture profile from configs/camera.yaml (default: %(default)s)")
+    parser.add_argument("--choose", action="store_true",
+                        help="pick the camera from a list instead of the profile's device_index")
+    return parser.parse_args()
+
+
 def main():
-    camera_index = choose_camera()
+    args = parse_args()
+    device = DEVICES[args.device]
+    camera_index = choose_camera() if args.choose else device["device_index"]
     images = ImageProcessor()
     labeler = CardLabeler()  # starts loading the OCR models in the background
 
     cap = cv2.VideoCapture(camera_index, CAMERA_BACKEND)
     if not cap.isOpened():
-        sys.exit(f"Error: Could not open camera {camera_index}.")
+        sys.exit(f"Error: Could not open camera {camera_index}. Use --choose to pick one from a list.")
     # Uncompressed 1080p is often limited to ~5 fps over USB; MJPG usually allows 30
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    # Cameras default to 640x480, where a card's id text is only a few px tall; ask for more
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+    # Cameras default to 640x480, where a card's id text is only a few px tall; ask for more.
+    # The camera may pick the nearest resolution/fps it has, so the actual values are printed below.
+    width, height = device["resolution"]
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FPS, device["target_fps"])
+    if "autofocus" in device:
+        cap.set(cv2.CAP_PROP_AUTOFOCUS, 1 if device["autofocus"] else 0)
+    print(f"Device profile: {args.device} (camera {camera_index})")
     print(f"Camera resolution: {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
           f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} @ {cap.get(cv2.CAP_PROP_FPS):.0f} fps")
     grabber = FrameGrabber(cap)
@@ -293,7 +309,7 @@ def main():
             label = labeler.label_at(x, y)
             draw_label(display, label or "Reading...", int(x * scale), int(y * scale))
 
-        panel = crop_panel(images, labeler, detected, display.shape[0])
+        panel = crop_panel(labeler, detected, display.shape[0])
         cv2.imshow("Visionborn - card detection", side_by_side(display, panel))
         cv2.imshow("Visionborn - edge detection steps",
                    make_grid(steps, scale=GRID_PANEL_W / steps[0].shape[1]))

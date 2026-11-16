@@ -9,15 +9,13 @@ import numpy as np
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from processors.card_processor import CardProcessor
-from processors.image_processor import ImageProcessor
-from processors.rapidocr_processor import RapidOCRProcessor
+from src.identification.ocr import DB_PATH, CardProcessor, RapidOCRProcessor
+from src.utils import config
+from src.utils.config import ROOT_DIR
 
-DB_PATH = ROOT_DIR / "data" / "lorcana_cards.db"
-IMAGES_DIR = ROOT_DIR / "images"
+IMAGES_DIR = config.path("database", "reference_images_dir")
 SAMPLE_SIZE = 10
 
 TILE_W, CROP_H, LABEL_H, COLS = 360, 110, 250, 5
@@ -42,16 +40,16 @@ def location_images():
         return {Path(image).as_posix() for image, in rows}
 
 
-def read_card(images, ocr, cards, img, kind, is_location):
+def read_card(ocr, cards, img, kind, is_location):
     if is_location:
         # Stand-in for fix_warp: turn the sideways scan upright so the name is legible
         img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
     if kind == "NAME":
-        region = images.crop_name(img, is_location)
+        region = ocr.crop_name(img, is_location)
         raw, query = ocr.extract_name(region)
         card, dist, confident, closest = cards.classify(query)
     else:
-        region = images.crop_id(img, is_location)
+        region = ocr.crop_id(img, is_location)
         raw = query = ocr.extract_id(region)
         card, dist, confident, closest = cards.classify_id(raw)
     return {"region": region, "raw": raw, "query": query, "card": card, "dist": dist,
@@ -104,7 +102,7 @@ def main():
     sample = random.sample(paths, SAMPLE_SIZE)
 
     locations = location_images()
-    images, ocr, cards = ImageProcessor(), RapidOCRProcessor(), CardProcessor()
+    ocr, cards = RapidOCRProcessor(), CardProcessor()
     tiles = []
     half = SAMPLE_SIZE // 2
     for i, path in enumerate(sample):
@@ -114,7 +112,7 @@ def main():
             print(f"[{kind}] {path}: could not read image")
             continue
         is_location = path.relative_to(ROOT_DIR).as_posix() in locations
-        read = read_card(images, ocr, cards, img, kind, is_location)
+        read = read_card(ocr, cards, img, kind, is_location)
         card, query = read["card"], read["query"]
 
         print(f"[{kind}] {path.relative_to(ROOT_DIR).as_posix()}{' (rotated)' if read['rotated'] else ''}")

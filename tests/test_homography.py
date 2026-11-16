@@ -7,13 +7,11 @@ import numpy as np
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from processors.card_processor import CardProcessor
-from processors.image_processor import ImageProcessor
-from processors.rapidocr_processor import RapidOCRProcessor
-from ocr_test import ascii_text
+from src.localization.classical import ImageProcessor
+from src.identification.ocr import CardProcessor, RapidOCRProcessor
+from test_ocr_crops import ascii_text
 
 IMAGES_DIR = Path(__file__).resolve().parent / "images"
 
@@ -21,10 +19,10 @@ CARD_H, LABEL_H, TILE_W, COLS = 300, 120, 240, 5
 LINE_H, WRAP = 15, 32
 
 
-def read_card(images, ocr, cards, card_img, is_location=False):
-    raw_name, query = ocr.extract_name(images.crop_name(card_img, is_location))
+def read_card(ocr, cards, card_img, is_location=False):
+    raw_name, query = ocr.extract_name(ocr.crop_name(card_img, is_location))
     name_match = cards.classify(query)
-    raw_id = ocr.extract_id(images.crop_id(card_img, is_location))
+    raw_id = ocr.extract_id(ocr.crop_id(card_img, is_location))
     id_match = cards.classify_id(raw_id)
     return {"raw_name": raw_name, "name": name_match, "raw_id": raw_id, "id": id_match}
 
@@ -83,7 +81,7 @@ def main():
 
         tiles = []
         for i, (card_img, x, y) in enumerate(detected, 1):
-            read = read_card(images, ocr, cards, card_img)
+            read = read_card(ocr, cards, card_img)
             print(f"  #{i} at ({x}, {y})")
             print(f"    NAME {describe(read['name'])}  OCR {read['raw_name']!r}")
             print(f"    ID   {describe(read['id'])}  OCR {read['raw_id']!r}")

@@ -1,4 +1,3 @@
-import os
 import sqlite3
 import sys
 import textwrap
@@ -9,8 +8,12 @@ import numpy as np
 
 sys.stdout.reconfigure(encoding="utf-8")  # identifiers contain "Â·"
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = ROOT_DIR / "data" / "lorcana_cards.db"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.utils import config
+from src.utils.config import ROOT_DIR
+
+DB_PATH = config.path("database", "sqlite_path")
 SAMPLE_SIZE = 5
 
 

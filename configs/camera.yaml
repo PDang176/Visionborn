@@ -1,0 +1,27 @@
+# Standardized output dimensions after perspective rectification
+rectification:
+  card_aspect_ratio: 0.7159        # 63mm width / 88mm height
+  target_width: 360                # Upright crop width in pixels
+  target_height: 503               # Upright crop height in pixels
+
+# Normalized bounding boxes [x_min, y_min, x_max, y_max] for Rule-Based OCR, tuned on the
+# reference scans. Locations are printed sideways, so once upright (landscape) they get their own.
+ocr_regions:
+  title_box: [0.02, 0.535, 0.98, 0.635]               # Name & version banner (full width: actions/items center it)
+  collector_id_box: [0.0, 0.945, 0.30, 1.0]           # Bottom-left collector number
+  location_title_box: [0.13, 0.50, 0.87, 0.635]       # Centered between the two stat shields
+  location_collector_id_box: [0.0, 0.89, 0.27, 0.985]
+
+# Capture devices (for 03_capture_video.py & live demo)
+devices:
+  usb_webcam_1080p:
+    device_index: 0                # OpenCV VideoCapture index
+    resolution: [1920, 1080]
+    target_fps: 30
+    autofocus: false
+
+  iphone_16:
+    stream_mode: "continuity"      # "continuity" (macOS) or "rtsp" / "usb"
+    device_index: 1
+    resolution: [1920, 1080]       # Or [3840, 2160] for 4K testing
+    target_fps: 60

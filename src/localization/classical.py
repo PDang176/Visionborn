@@ -1,16 +1,11 @@
 import numpy as np
 import cv2
 
-# Crop regions as fractions of the card (x0, y0, x1, y1), tuned on the 367x512 card scans.
-# Name + version sit in the banner just below the art (left-aligned on characters,
-# centered on actions/items, so the box spans the full width); the collector id
-# ("10/204 • EN • 1") is printed in the bottom-left corner.
-NAME_BOX = (0.02, 0.535, 0.98, 0.635)
-ID_BOX = (0.0, 0.945, 0.30, 1.0)
-# Location cards are printed sideways; once upright (landscape) the name is centered
-# between the two stat shields and the id is bottom-left again.
-LOCATION_NAME_BOX = (0.13, 0.50, 0.87, 0.635)
-LOCATION_ID_BOX = (0.0, 0.89, 0.27, 0.985)
+from src.utils import config
+
+PARAMS = config.load("benchmark")["localizers"]["classical"]
+RECTIFICATION = config.load("camera")["rectification"]
+
 
 class ImageProcessor:
     def __order_points(self, pts):
@@ -26,37 +21,25 @@ class ImageProcessor:
 
         return rect
 
-    def __fix_warp(self, image, cards, width=630, height=880):
+    def __fix_warp(self, image, cards):
+        # Every card is warped to the same upright size, so downstream crops and descriptors
+        # see a consistent scale no matter how far the card is from the camera
+        width, height = RECTIFICATION["target_width"], RECTIFICATION["target_height"]
+        dest = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]],
+                        dtype="float32")
         warped_cards = []
 
         for card, x, y in cards:
             rect = self.__order_points(card)
             (tl, tr, br, bl) = rect
 
-            bottom_width = np.sqrt(((br[0] - bl[0]) ** 2) + ((br[1] - bl[1]) ** 2))
-            top_width = np.sqrt( ((tr[0] - tl[0]) ** 2) + ((tr[1] - tl[1]) ** 2))
-            max_width = max(int(bottom_width), int(top_width))
-
-            right_height = np.sqrt(((tr[0] - br[0]) ** 2) + ((tr[1] - br[1]) **2)) 
-            left_height = np.sqrt(((tl[0] - bl[0]) ** 2) + ((tl[1] - bl[1]) **2))
-            max_height = max(int(right_height), int(left_height)) 
-
-            dest = np.array([
-                [0, 0],
-                [max_width - 1, 0],
-                [max_width - 1, max_height - 1],
-                [0, max_height - 1]
-            ], dtype="float32")
+            # A card lying sideways (exerted, or a location) has its long edge across: start the
+            # corners at its bottom-left so the warp also turns it 90 degrees clockwise
+            if np.linalg.norm(tr - tl) > np.linalg.norm(bl - tl):
+                rect = np.roll(rect, 1, axis=0)
 
             matrix = cv2.getPerspectiveTransform(rect, dest)
-            warped_card = cv2.warpPerspective(image, matrix, (max_width, max_height))
-
-            if max_width > max_height:
-                center = (max_height / 2, max_height / 2)
-                rotate = cv2.getRotationMatrix2D(center, 270, 1.0)
-                warped_card = cv2. warpAffine(warped_card, rotate, (max_height, max_width))
-
-            warped_cards.append((warped_card, x, y))
+            warped_cards.append((cv2.warpPerspective(image, matrix, (width, height)), x, y))
 
         return warped_cards
 
@@ -78,7 +61,7 @@ class ImageProcessor:
         lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
         l, a, b = cv2.split(lab)
 
-        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        clahe = cv2.createCLAHE(clipLimit=PARAMS["clahe_clip_limit"], tileGridSize=(8, 8))
         l = clahe.apply(l)
 
         lab = cv2.merge((l, a, b))
@@ -91,7 +74,7 @@ class ImageProcessor:
         img_gray = cv2.cvtColor(img_blurred, cv2.COLOR_BGR2GRAY)
         
         # Canny Edge Detection
-        img_edges = cv2.Canny(img_gray, 40, 120)
+        img_edges = cv2.Canny(img_gray, *PARAMS["canny_thresholds"])
         kernel = np.ones((5, 5), np.uint8)
         dilated = cv2.dilate(img_edges, kernel, iterations=1)
         img_eroded = cv2.erode(dilated, kernel, iterations=1)
@@ -105,7 +88,9 @@ class ImageProcessor:
             contours += cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
 
         candidates = []
-        minArea = 5000
+        frame_area = img.shape[0] * img.shape[1]
+        minArea = PARAMS["min_contour_area_ratio"] * frame_area
+        target_ratio = RECTIFICATION["card_aspect_ratio"]
 
         # Filter for card shape
         for c in contours:
@@ -125,11 +110,11 @@ class ImageProcessor:
             (w, h) = rect[1]
 
             # The photo's own frame can pass every shape check, so skip near-full-image boxes
-            if w * h < minArea or w * h > 0.9 * img.shape[0] * img.shape[1]:
+            if w * h < minArea or w * h > 0.9 * frame_area:
                 continue
 
             aspect_ratio = min(w, h) / max(w, h)
-            if not (0.5 < aspect_ratio < 0.85):
+            if abs(aspect_ratio - target_ratio) > PARAMS["aspect_ratio_tolerance"]:
                 continue
 
             # A card outline with small gaps at the corners traces along the edge line instead of
@@ -160,16 +145,3 @@ class ImageProcessor:
         cards = self.__fix_warp(full, cards)
 
         return ([img, img_normalized, img_blurred, img_gray, img_edges, img_eroded, img_contours, img_bounds], cards)
-    
-    def __crop(self, img, box):
-        h, w = img.shape[:2]
-        x0, y0, x1, y1 = box
-        return img[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]
-
-    # card_img must already be upright with the name legible, so locations come in landscape.
-    # Upscaling for OCR is left to RapidOCRProcessor.
-    def crop_name(self, card_img, is_location=False):
-        return self.__crop(card_img, LOCATION_NAME_BOX if is_location else NAME_BOX)
-
-    def crop_id(self, card_img, is_location=False):
-        return self.__crop(card_img, LOCATION_ID_BOX if is_location else ID_BOX)
