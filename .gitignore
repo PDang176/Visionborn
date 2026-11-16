@@ -1,21 +1,5 @@
 # ==============================================================================
-# 1. ELECTRON & VITE BUILD ARTIFACTS
-# ==============================================================================
-# Electron Forge build and package distribution outputs
-client/out/
-client/dist/
-
-# Vite default compilation cache directory
-client/.vite/
-
-# TypeScript incremental build cache profiles
-*.tsbuildinfo
-
-# Node package dependencies
-node_modules/
-
-# ==============================================================================
-# 2. PYTHON CV SERVER & ENVIRONMENT
+# 1. PYTHON & ENVIRONMENT
 # ==============================================================================
 # Local Python virtual environments
 .venv/
@@ -33,9 +17,9 @@ node_modules/
 htmlcov/
 
 # Python package installer distributions & shared libraries
-server/build/
-server/dist/
-server/eggs/
+build/
+dist/
+eggs/
 *.egg-info/
 *.egg
 
@@ -43,14 +27,14 @@ server/eggs/
 .ipynb_checkpoints
 
 # ==============================================================================
-# 3. SECURE CREDENTIALS & LOCAL DATA
+# 2. SECURE CREDENTIALS & LOCAL DATA
 # ==============================================================================
-# Local runtime environment settings (never push server ports or API tokens)
+# Local runtime environment settings (never push ports or API tokens)
 .env
 .env.*
 !.env.example
 
-# SQLite databases, rebuilt locally by server/data/init_db.py
+# SQLite databases, rebuilt locally by data/init_db.py
 *.sqlite
 *.sqlite3
 *.db
@@ -58,13 +42,14 @@ server/eggs/
 *.db-shm
 *.db-wal
 
+# Downloaded card images (data/download_images.py)
+/images/
+
 # ==============================================================================
-# 4. SYSTEM NOISE & DEV TOOL LOGS
+# 3. SYSTEM NOISE & DEV TOOL LOGS
 # ==============================================================================
 # Diagnostic logs
 *.log
-npm-debug.log*
-yarn-debug.log*
 
 # Editor and personal tool settings
 .idea/
