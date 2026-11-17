@@ -1,95 +1,117 @@
-import json
+from __future__ import annotations
+
+import heapq
 import re
-import sqlite3
 import unicodedata
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
-from rapidfuzz import process
+import numpy as np
 from rapidfuzz.distance import Levenshtein
 from rapidocr import RapidOCR
 
-from src.utils import config
-
-DB_PATH = config.path("database", "sqlite_path")
-REGIONS = config.load("camera")["ocr_regions"]
-
-# ── Text extraction (RapidOCR) ───────────────────────────────────────────────
-UPSCALE = 3  # small text OCRs much better when enlarged
-# px border added after upscaling; text touching the crop edge often goes undetected
-NAME_PADDING = 15
-ID_PADDING = 10
-# RapidOCR's text detector resizes every image before searching it; its default ("min", 736)
-# enlarges the short side to 736 px, turning a 954x150 name banner into ~4700x736 and taking
-# ~1 s. Capping the long side reads names 5x faster and more accurately, but the tiny id line
-# reads best with the default.
-NAME_DET_LIMIT = {"Det.limit_type": "max", "Det.limit_side_len": 960}
-ID_DET_LIMIT = {}
-
-# ── Catalog search (RapidFuzz) ───────────────────────────────────────────────
-# Minimum normalized Levenshtein similarity (0-100) for a fuzzy match to count as confident
-FUZZY_CUTOFF = config.load("benchmark")["identifiers"]["ocr"]["fuzzy_cutoff"]
-TOP_N = max(config.load("benchmark")["runtime"]["top_k"])  # closest matches to return
-
-# Promo totals aren't numeric and variants carry a letter, e.g. "1/DIS • EN • 4", "4a/204 • EN • 3"
-ID_RE = re.compile(r"(\d+[A-Z]?)\s*/\s*([A-Z0-9]+)")
+from src.identification.base import BaseIdentifier, IdentificationResult
+from src.utils.config import get_config
+from src.utils.db import CardDatabase, CardRecord
 
 
-def _crop(img, box):
-    # box is (x0, y0, x1, y1) as fractions of the image
-    h, w = img.shape[:2]
-    x0, y0, x1, y1 = box
-    return img[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]
+class OCRIdentifier(BaseIdentifier):
+    """Rule-based region-crop OCR identifier using RapidOCR + RapidFuzz.
 
+    Workflow:
+      1. Crops the name banner from an upright rectified card image (locations are
+         landscape once upright and have their own region).
+      2. Upscales and pads the crop, then runs local ONNX text detection, angle
+         classification, and recognition via RapidOCR.
+      3. Cleans the text into the catalog's simple_name format ("ariel on human legs") and
+         ranks catalog names by Levenshtein distance to it.
+    """
 
-class RapidOCRProcessor:
-    def __init__(self, upscale=UPSCALE, name_padding=NAME_PADDING, id_padding=ID_PADDING, threads=-1):
+    # Small text OCRs much better when enlarged
+    UPSCALE = 3
+    # px border added after upscaling; text touching the crop edge often goes undetected
+    PADDING = 15
+    # RapidOCR's text detector resizes every image before searching it; its default ("min", 736)
+    # enlarges the short side to 736 px, turning a 954x150 name banner into ~4700x736 and taking
+    # ~1 s. Capping the long side reads names 5x faster and more accurately.
+    DET_LIMIT = {"Det.limit_type": "max", "Det.limit_side_len": 960}
+    # Extra edit charged when the read matches only the start of a name (see _distance)
+    PREFIX_PENALTY = 1
+
+    def __init__(
+        self,
+        db: Optional[CardDatabase] = None,
+        paths_cfg: Optional[Dict[str, Any]] = None,
+        camera_cfg: Optional[Dict[str, Any]] = None,
+        benchmark_cfg: Optional[Dict[str, Any]] = None,
+        threads: int = -1,
+        upscale: int = UPSCALE,
+        padding: int = PADDING,
+    ) -> None:
+        cfg = get_config()
+        paths_cfg = paths_cfg or cfg.paths
+        camera_cfg = camera_cfg or cfg.camera
+        benchmark_cfg = benchmark_cfg or cfg.benchmark
+
         # threads caps the CPU cores each read uses (-1 = all), leaving room for other work
         self.upscale = upscale
-        self.name_padding = name_padding
-        self.id_padding = id_padding
-        self.name_engine = self.__engine(NAME_DET_LIMIT, threads)
-        self.id_engine = self.__engine(ID_DET_LIMIT, threads)
+        self.padding = padding
 
-    def __engine(self, det_limit, threads):
-        return RapidOCR(
+        # Region-of-interest boxes from camera.yaml, as (x0, y0, x1, y1) fractions of the image
+        self.regions: Dict[str, List[float]] = camera_cfg["ocr_regions"]
+
+        # Max edit distance for the Top-1 match to count as confident
+        self.max_edit_distance = int(benchmark_cfg["identifiers"]["ocr"]["max_edit_distance"])
+
+        # Load local RapidOCR ONNX models
+        models = paths_cfg["models"]["rapidocr"]
+        self.engine = RapidOCR(
             params={
-                "Det.model_path": str(config.path("models", "rapidocr", "det_model_path")),
-                "Cls.model_path": str(config.path("models", "rapidocr", "cls_model_path")),
-                "Rec.model_path": str(config.path("models", "rapidocr", "rec_model_path")),
+                "Det.model_path": str(cfg.resolve_path(models["det_model_path"])),
+                "Cls.model_path": str(cfg.resolve_path(models["cls_model_path"])),
+                "Rec.model_path": str(cfg.resolve_path(models["rec_model_path"])),
                 "EngineConfig.onnxruntime.intra_op_num_threads": threads,
-                **det_limit,
+                **self.DET_LIMIT,
             }
         )
 
-    # card_img must already be upright with the name legible (the localizer's rectified crop),
-    # so locations come in landscape. Upscaling happens in extract_name / extract_id.
-    @staticmethod
-    def crop_name(card_img, is_location=False):
-        return _crop(card_img, REGIONS["location_title_box" if is_location else "title_box"])
+        # In-memory catalog; pass one in to share it with other identifiers
+        self.db = db or CardDatabase()
+        # Reprints and enchanted versions share a name, so search against the first printing.
+        # simple_name ("pongo ol' rascal") is the format _clean_name produces.
+        self.name_index: Dict[str, CardRecord] = {
+            name: self.db.get_by_name(name)[0] for name in self.db.names()}
+        self._names: List[str] = list(self.name_index)
 
-    @staticmethod
-    def crop_id(card_img, is_location=False):
-        return _crop(card_img, REGIONS["location_collector_id_box" if is_location else "collector_id_box"])
+    # ── Cropping ─────────────────────────────────────────────────────────────
 
-    def extract_name(self, image_array):
-        raw = self.__read(self.name_engine, image_array, self.name_padding)
-        return raw, self.__clean_text(raw)
+    def crop_name(self, card_img: np.ndarray, is_location: bool = False) -> np.ndarray:
+        """Cut the name banner out of an upright card (the detector's rectified crop)."""
+        x0, y0, x1, y1 = self.regions["location_title_box" if is_location else "title_box"]
+        h, w = card_img.shape[:2]
+        return card_img[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]
 
-    def extract_id(self, image_array):
-        # CardProcessor parses the raw id text itself, so there is no cleaning here
-        return self.__read(self.id_engine, image_array, self.id_padding)
+    # ── Text extraction (RapidOCR) ───────────────────────────────────────────
 
-    def __read(self, engine, image_array, padding):
+    def extract_name(self, crop: np.ndarray) -> Tuple[str, str]:
+        """Return (raw OCR text, text cleaned into the catalog's simple_name format)."""
+        raw = self._read(crop)
+        return raw, self._clean_name(raw)
+
+    def _read(self, crop: np.ndarray) -> str:
+        if crop.size == 0:
+            return ""
         if self.upscale != 1:
-            image_array = cv2.resize(image_array, None, fx=self.upscale, fy=self.upscale,
-                                     interpolation=cv2.INTER_CUBIC)
-        if padding:
-            image_array = cv2.copyMakeBorder(image_array, padding, padding, padding, padding,
-                                             cv2.BORDER_REPLICATE)
-        result = engine(image_array)
+            crop = cv2.resize(crop, None, fx=self.upscale, fy=self.upscale,
+                              interpolation=cv2.INTER_CUBIC)
+        if self.padding:
+            p = self.padding
+            crop = cv2.copyMakeBorder(crop, p, p, p, p, cv2.BORDER_REPLICATE)
+        result = self.engine(crop)
         return " ".join(result.txts).strip() if result.txts else ""
 
-    def __clean_text(self, raw: str) -> str:
+    @staticmethod
+    def _clean_name(raw: str) -> str:
         # Match the database's simple_name: "Mr. Smee 3" -> "mr smee", "Pongo OL' RASCAL" -> "pongo ol' rascal"
         if not raw:
             return ""
@@ -103,57 +125,50 @@ class RapidOCRProcessor:
 
         return " ".join(cleaned.split())
 
+    # ── Catalog search (RapidFuzz) ───────────────────────────────────────────
 
-class CardProcessor:
-    def __init__(self, db_path=DB_PATH):
-        self.by_name, self.by_id = self.__load_cards(db_path)
-        # Reprints and enchanted versions share a name, so search against the first printing
-        self.name_index = {key: cards[0] for key, cards in self.by_name.items()}
+    def identify(self, rectified_crop: np.ndarray, top_k: int = 5,
+                 is_location: bool = False) -> IdentificationResult:
+        """Read the name banner and rank catalog cards by how closely their names match.
 
-    def __load_cards(self, db_path):
-        by_name, by_id = {}, {}
-        with sqlite3.connect(db_path) as conn:
-            rows = conn.execute(
-                "SELECT full_identifier, name, version, simple_name, abilities, flavor_text FROM cards")
-            for full_id, name, version, simple_name, abilities, flavor_text in rows:
-                card = {"id": full_id, "name": name, "version": version,
-                        "abilities": json.loads(abilities or "[]"), "flavor_text": flavor_text}
-                # simple_name ("pongo ol' rascal") is the format RapidOCRProcessor cleans text into
-                by_name.setdefault(simple_name, []).append(card)
-                by_id[self.__id_key(full_id)] = card
-        return by_name, by_id
-
-    def __id_key(self, text):
-        # "130/204 • EN • 1" or OCR's "130/204·EN 1.1" -> "130/204 1". OCR often reads the
-        # "•" before the set as "1" or ".", so the set is the last number after "num/total".
-        text = text.upper()
-        match = ID_RE.search(text)
-        if not match:
-            return " ".join(re.findall(r"[0-9/]+", text))
-        sets = re.findall(r"Q?\d+", text[match.end():].replace("EN", " "))
-        return f"{match[1]}/{match[2]} {sets[-1] if sets else ''}".strip()
-
-    def __search(self, query, index):
-        """Return (best card or None, distance, confident, [(card, distance)] closest matches)."""
+        Candidates are ranked by Levenshtein edit distance (see _distance); scores are
+        1 - distance / longer length, in [0, 1]. metadata["confident"] is True when the Top-1
+        match is within max_edit_distance edits and no other card ties it.
+        """
+        raw, query = self.extract_name(self.crop_name(rectified_crop, is_location))
+        metadata: Dict[str, Any] = {"raw_text": raw, "query": query, "confident": False}
         if not query:
-            return None, None, False, []
-        if query in index:
-            return index[query], 0, True, []
-        closest = process.extract(query, list(index), scorer=Levenshtein.distance, limit=TOP_N)
-        best_key, dist, _ = closest[0]
-        # Judge confidence relative to length: 3 edits is a near miss on a long name but a
-        # different card on a short collector id
-        confident = Levenshtein.normalized_similarity(query, best_key) * 100 >= FUZZY_CUTOFF
-        return index[best_key], dist, confident, [(index[key], d) for key, d, _ in closest]
+            return IdentificationResult(metadata=metadata)
 
-    def classify(self, cleaned_text: str):
-        """Find the card whose name + version best matches RapidOCRProcessor's cleaned text."""
-        return self.__search(cleaned_text, self.name_index)
+        # Rank by edit count; an exact read has distance 0 and comes first. One extra candidate
+        # shows whether the Top-1 distance is tied.
+        closest = heapq.nsmallest(max(top_k, 2), ((self._distance(query, name), i, name)
+                                                  for i, name in enumerate(self._names)))
+        distances = [dist for dist, _, _ in closest]
+        result = IdentificationResult(
+            predicted_ids=[self.name_index[name].id for _, _, name in closest[:top_k]],
+            scores=[1 - dist / max(len(query), len(name)) for dist, _, name in closest[:top_k]],
+            metadata=metadata,
+        )
+        metadata["distances"] = distances[:top_k]
+        # A name-only read ("tanana") ties every version of that character, so it can't be
+        # confident even though it matches them
+        tied = len(distances) > 1 and distances[1] == distances[0]
+        metadata["confident"] = distances[0] <= self.max_edit_distance and not tied
+        return result
 
-    def classify_id(self, raw_text: str):
-        """Find the card from raw OCR of the collector id ("10/204 • EN • 1") in the bottom-left."""
-        return self.__search(self.__id_key(raw_text or ""), self.by_id)
+    @classmethod
+    def _distance(cls, query: str, name: str) -> int:
+        """Levenshtein edits from the OCR'd query to a catalog name.
 
-    @staticmethod
-    def title(card):
-        return f"{card['name']} - {card['version']}" if card["version"] else card["name"]
+        Small or blurry cards often lose the version subtitle, leaving just "tanana" for
+        "tanana wise woman". Compared whole that's 11 edits, more than the 3 to "tangle", so the
+        query is also compared with the same number of the name's leading words, charged
+        PREFIX_PENALTY extra so a complete read still wins.
+        """
+        dist = Levenshtein.distance(query, name)
+        query_words, name_words = query.count(" ") + 1, name.split()
+        if query_words < len(name_words):
+            prefix = " ".join(name_words[:query_words])
+            dist = min(dist, Levenshtein.distance(query, prefix) + cls.PREFIX_PENALTY)
+        return dist

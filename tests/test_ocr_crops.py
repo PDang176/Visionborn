@@ -1,142 +1,159 @@
-import random
-import sqlite3
-import sys
-import textwrap
+from __future__ import annotations
+
+import json
 from pathlib import Path
+from typing import Dict, List
 
 import cv2
 import numpy as np
+import pytest
 
-sys.stdout.reconfigure(encoding="utf-8")
+from src.identification.ocr import OCRIdentifier
+from src.utils.config import load_project_config
+from src.utils.db import CardDatabase, CardRecord
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from src.identification.ocr import DB_PATH, CardProcessor, RapidOCRProcessor
-from src.utils import config
-from src.utils.config import ROOT_DIR
-
-IMAGES_DIR = config.path("database", "reference_images_dir")
-SAMPLE_SIZE = 10
-
-TILE_W, CROP_H, LABEL_H, COLS = 360, 110, 250, 5
-LINE_H, WRAP = 15, 46
-
-# OpenCV's fonts are ASCII-only, so spell out the card symbols
-SYMBOLS = {"⬡": "{ink}", "¤": "{str}", "⟳": "{exert}", "◊": "{lore}", "⛉": "{will}",
-           "◉": "{inkwell}", "•": "-", "—": "-", "–": "-", "“": '"', "”": '"',
-           "‘": "'", "’": "'", "·": "-", "ā": "a"}
+cfg = load_project_config()
+TARGET_SIZE = (cfg.camera["rectification"]["target_width"], cfg.camera["rectification"]["target_height"])
+# Name crops from test_title_box_lines_up_in_every_set are saved here for a visual check
+MONTAGE_PATH = cfg.root_dir / "results" / "test_ocr_crops" / "name_crops.png"
 
 
-def ascii_text(text):
-    for symbol, word in SYMBOLS.items():
-        text = text.replace(symbol, word)
-    return text.encode("ascii", "replace").decode()
+@pytest.fixture(scope="module")
+def ocr_setup():
+    """Load config, database, and OCRIdentifier once for the test module."""
+    sqlite_path = cfg.resolve_path(cfg.paths["database"]["sqlite_path"])
+    db = CardDatabase(sqlite_path, cfg.root_dir)
+    identifier = OCRIdentifier(db, cfg.paths, cfg.camera, cfg.benchmark)
+    return db, identifier
 
 
-def location_images():
-    # Image paths (relative to ROOT_DIR) of every location card, which are scanned sideways
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute("SELECT image FROM cards WHERE type = 'Location' AND image IS NOT NULL")
-        return {Path(image).as_posix() for image, in rows}
+@pytest.fixture(scope="module")
+def location_ids() -> set:
+    # The database doesn't store card types, so read which cards are locations from the catalog
+    with open(cfg.path("database", "raw_catalog_json"), encoding="utf-8") as f:
+        return {c["id"] for c in json.load(f)["cards"] if c.get("type") == "Location"}
 
 
-def read_card(ocr, cards, img, kind, is_location):
+def load_rectified(db: CardDatabase, record: CardRecord, is_location: bool = False) -> np.ndarray:
+    """A reference scan as the detector would hand it over: upright, at the rectified size."""
+    image_path = db.resolve_image_path(record)
+    assert image_path.exists(), f"Reference image missing on disk: {image_path}"
+    img = cv2.imread(str(image_path))
+    assert img is not None, f"Failed to load image via OpenCV: {image_path}"
     if is_location:
-        # Stand-in for fix_warp: turn the sideways scan upright so the name is legible
+        # Locations are scanned sideways; the detector turns them so the name is legible
         img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
-    if kind == "NAME":
-        region = ocr.crop_name(img, is_location)
-        raw, query = ocr.extract_name(region)
-        card, dist, confident, closest = cards.classify(query)
-    else:
-        region = ocr.crop_id(img, is_location)
-        raw = query = ocr.extract_id(region)
-        card, dist, confident, closest = cards.classify_id(raw)
-    return {"region": region, "raw": raw, "query": query, "card": card, "dist": dist,
-            "confident": confident, "closest": closest, "rotated": is_location}
+        return cv2.resize(img, TARGET_SIZE[::-1], interpolation=cv2.INTER_AREA)
+    return cv2.resize(img, TARGET_SIZE, interpolation=cv2.INTER_AREA)
 
 
-def result_lines(kind, path, read):
-    """Lines of (text, BGR color) drawn under the crop."""
-    white, gray, yellow, green, orange = (255,) * 3, (190,) * 3, (0, 255, 255), (80, 220, 80), (0, 160, 255)
-    card, closest = read["card"], read["closest"]
-    rotated = " (rotated)" if read["rotated"] else ""
-    lines = [(f"{kind}: {path.parent.name}/{path.name[:20]}{rotated}", yellow)]
-    lines += [(l, white) for l in textwrap.wrap(ascii_text(f"OCR: {read['raw'] or '<no text found>'}"), WRAP)[:2]]
-    if read["dist"] == 0:
-        lines.append((ascii_text(f"MATCH: {CardProcessor.title(card)}"), green))
-        lines.append((ascii_text(f"  {card['id']}"), green))
-        abilities = [a.replace("\n", " ") for a in card["abilities"]] or ["(no ability text in database)"]
-        for ability in abilities:
-            lines += [(l, gray) for l in textwrap.wrap(ascii_text(ability), WRAP)]
-    elif card is None:
-        lines.append(("NO MATCH - OCR found nothing to search", orange))
-    else:
-        lines.append((ascii_text(f"NO MATCH for '{read['query']}' - closest:"), orange))
-        for i, (match, dist) in enumerate(closest, 1):
-            label = match["id"] if kind == "ID" else CardProcessor.title(match)
-            lines += [(l, gray) for l in textwrap.wrap(ascii_text(f"{i}. {label} (dist {dist})"), WRAP)[:1]]
-    max_lines = LABEL_H // LINE_H
-    if len(lines) > max_lines:
-        lines = lines[:max_lines - 1] + [("...", gray)]
-    return lines
+def cards_per_set(db: CardDatabase, skip: set, n: int) -> Dict[str, List[CardRecord]]:
+    """The n lowest-id non-location cards in each image folder (one folder per set)."""
+    by_set: Dict[str, List[CardRecord]] = {}
+    for rec in db.all_records():
+        cards = by_set.setdefault(Path(rec.image_path).parent.name, [])
+        if rec.id not in skip and len(cards) < n:
+            cards.append(rec)
+    return by_set
 
 
-def make_tile(region, lines):
-    canvas = np.zeros((CROP_H + LABEL_H, TILE_W, 3), np.uint8)
-    scale = min(TILE_W / region.shape[1], CROP_H / region.shape[0])
-    small = cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    y, x = (CROP_H - small.shape[0]) // 2, (TILE_W - small.shape[1]) // 2
-    canvas[y:y + small.shape[0], x:x + small.shape[1]] = small
-    for i, (text, color) in enumerate(lines):
-        cv2.putText(canvas, text, (6, CROP_H + 14 + i * LINE_H),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1, cv2.LINE_AA)
-    cv2.rectangle(canvas, (0, 0), (TILE_W - 1, CROP_H + LABEL_H - 1), (90, 90, 90), 1)
-    return canvas
+def test_ocr_identifies_exact_reference_crop(ocr_setup) -> None:
+    """Feed a pristine reference card into OCRIdentifier and verify it matches top-1."""
+    db, identifier = ocr_setup
+    records = db.all_records()
+    assert len(records) > 0, "Database must not be empty to test OCR crops."
+
+    # Pick the first reference card in the database
+    sample = records[0]
+    crop = load_rectified(db, sample)
+
+    # Run Stage 2 identification
+    result = identifier.identify(crop, top_k=5)
+
+    assert result.predicted_ids, f"OCRIdentifier returned empty predictions. metadata: {result.metadata}"
+    # OCR reads only the name, and reprints share it, so compare names rather than ids
+    top1 = db.get_by_id(result.top1_id)
+    assert top1.simple_name == sample.simple_name, (
+        f"Top-1 mismatch for '{sample.simple_name}': got '{top1.simple_name}' "
+        f"(score: {result.top1_score}), metadata: {result.metadata}"
+    )
+    assert result.top1_score is not None
+    assert result.top1_score > 0.8, f"OCR confidence score too low: {result.top1_score}"
+    assert result.metadata["confident"]
 
 
-def main():
-    paths = sorted(IMAGES_DIR.rglob("*.jpg"))
-    if len(paths) < SAMPLE_SIZE:
-        sys.exit(f"Need at least {SAMPLE_SIZE} images in {IMAGES_DIR}/, found {len(paths)}")
-    sample = random.sample(paths, SAMPLE_SIZE)
+def test_title_box_lines_up_in_every_set(ocr_setup, location_ids) -> None:
+    """The title box must land on the name banner in every set's frame design.
 
-    locations = location_images()
-    ocr, cards = RapidOCRProcessor(), CardProcessor()
-    tiles = []
-    half = SAMPLE_SIZE // 2
-    for i, path in enumerate(sample):
-        kind = "NAME" if i < half else "ID"
-        img = cv2.imread(str(path))
-        if img is None:
-            print(f"[{kind}] {path}: could not read image")
-            continue
-        is_location = path.relative_to(ROOT_DIR).as_posix() in locations
-        read = read_card(ocr, cards, img, kind, is_location)
-        card, query = read["card"], read["query"]
+    Reads up to 5 cards per set and fails a set when most of them misread. A few special-art
+    cards (e.g. some challenge2 / cc1 full-art frames) print the name lower than the standard
+    banner, so a single miss is reported but tolerated. Every read name crop is saved as a
+    montage (results/test_ocr_crops/name_crops.png) to check by eye.
+    """
+    db, identifier = ocr_setup
+    failures: List[str] = []
+    tolerated: List[str] = []
+    tiles: List[np.ndarray] = []
+    for set_name, recs in sorted(cards_per_set(db, location_ids, n=5).items()):
+        misses = []
+        for rec in recs:
+            crop = load_rectified(db, rec)
+            result = identifier.identify(crop, top_k=5)
+            read = db.get_by_id(result.top1_id).simple_name if result.top1_id else None
+            ok = read == rec.simple_name
+            if not ok:
+                misses.append(f"'{rec.simple_name}' read {result.metadata['raw_text']!r} -> '{read}'")
 
-        print(f"[{kind}] {path.relative_to(ROOT_DIR).as_posix()}{' (rotated)' if read['rotated'] else ''}")
-        print(f"    OCR {read['raw']!r}")
-        if read["dist"] == 0:
-            print(f"    MATCH {query!r} -> {CardProcessor.title(card)}  [{card['id']}]")
-            for ability in card["abilities"]:
-                print(f"      {ability.replace(chr(10), ' ')}")
-        elif card is None:
-            print("    NO MATCH - OCR found nothing to search")
-        else:
-            print(f"    NO MATCH for {query!r}, closest:")
-            for match, dist in read["closest"]:
-                print(f"      {CardProcessor.title(match)}  [{match['id']}]  (distance {dist})")
-        tiles.append(make_tile(read["region"], result_lines(kind, path, read)))
+            tile = cv2.resize(identifier.crop_name(crop), (480, 60), interpolation=cv2.INTER_AREA)
+            label = np.zeros((22, 480, 3), np.uint8)
+            text = f"{set_name}: {result.metadata['raw_text']}".encode("ascii", "replace").decode()
+            cv2.putText(label, text[:70], (4, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                        (80, 220, 80) if ok else (0, 0, 255), 1, cv2.LINE_AA)
+            tiles.append(np.vstack([tile, label]))
 
-    while len(tiles) % COLS:
-        tiles.append(np.zeros_like(tiles[0]))
-    rows = [np.hstack(tiles[i:i + COLS]) for i in range(0, len(tiles), COLS)]
-    cv2.imshow("Lorcana OCR test", np.vstack(rows))
-    print("\nShowing crops - press any key in the image window to close.")
-    cv2.waitKey(0)
-    cv2.destroyAllWindows()
+        if recs and len(misses) * 2 > len(recs):
+            failures.append(f"{set_name}: {len(misses)}/{len(recs)} misread: " + "; ".join(misses))
+        elif misses:
+            tolerated += [f"{set_name}: {m}" for m in misses]
+
+    MONTAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(MONTAGE_PATH), np.vstack(tiles))
+    if tolerated:
+        print("Tolerated single-card misreads (special frames):\n  " + "\n  ".join(tolerated))
+    assert not failures, (f"Title box misses most cards in {len(failures)} set(s) "
+                          f"(see {MONTAGE_PATH}):\n" + "\n".join(failures))
 
 
-if __name__ == "__main__":
-    main()
+def test_location_title_box_lines_up(ocr_setup, location_ids) -> None:
+    """Locations are landscape once upright and use location_title_box."""
+    db, identifier = ocr_setup
+    locations = [rec for rec in db.all_records() if rec.id in location_ids]
+    assert locations, "No location cards found in the catalog."
+
+    sample = locations[0]
+    crop = load_rectified(db, sample, is_location=True)
+    result = identifier.identify(crop, top_k=5, is_location=True)
+    top1 = db.get_by_id(result.top1_id) if result.top1_id else None
+    assert top1 is not None and top1.simple_name == sample.simple_name, (
+        f"Location '{sample.simple_name}' misread: {result.metadata}")
+
+
+@pytest.mark.parametrize("card_height", [503, 300])
+def test_accuracy_on_reference_sample(ocr_setup, location_ids, card_height: int) -> None:
+    """Top-1 name accuracy on 100 reference cards, at full rectified size and as a card
+    ~300 px tall in a webcam frame would be (downscaled, then rectified back up)."""
+    db, identifier = ocr_setup
+    records = [r for r in db.all_records() if r.id not in location_ids]
+    sample = records[:: max(1, len(records) // 100)][:100]
+
+    misses = []
+    for rec in sample:
+        crop = load_rectified(db, rec)
+        small = (round(card_height * TARGET_SIZE[0] / TARGET_SIZE[1]), card_height)
+        crop = cv2.resize(cv2.resize(crop, small, interpolation=cv2.INTER_AREA), TARGET_SIZE)
+        result = identifier.identify(crop, top_k=5)
+        if result.top1_id is None or db.get_by_id(result.top1_id).simple_name != rec.simple_name:
+            misses.append(f"{rec.simple_name!r} read as {result.metadata['raw_text']!r}")
+
+    accuracy = 1 - len(misses) / len(sample)
+    assert accuracy >= 0.9, f"Top-1 accuracy {accuracy:.0%} at {card_height}px; misses: {misses[:10]}"

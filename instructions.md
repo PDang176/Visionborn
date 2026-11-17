@@ -13,7 +13,8 @@ Visionborn/
 │   ├── lorcana_cards.db      # SQLite 3 (name, version, ID, path)
 │   ├── indices/              # Serialized precomputed lookup indices
 │   │   ├── phash_table.npz   # 64-bit hashes + primary key map
-│   │   ├── sift_orb.pkl      # Precomputed keypoints & descriptors
+│   │   ├── sift.pkl          # Precomputed SIFT keypoints & descriptors
+│   │   ├── orb.pkl           # Precomputed ORB keypoints & descriptors
 │   │   ├── dinov3.faiss      # Normalized 768-d FP32 Faiss index
 │   │   └── radio.faiss       # Normalized NVlabs RADIO Faiss index
 │   └── eval_captures/        # Ground-truth tabletop video feeds
@@ -30,8 +31,9 @@ Visionborn/
 │
 ├── scripts/                  # CLI entry points (run in order)
 │   ├── 01_ingest_catalog.py  # Parse allCards.json -> DB & images/
-│   ├── 02_build_indices.py   # Precompute pHash, SIFT/ORB & ViT indices
-│   ├── 03_capture_video.py   # Record USB / iPhone 16 evaluation clips
+│   ├── 02_build_indices.py   # Precompute pHash, SIFT, ORB & ViT indices
+│   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips
+│   ├── 03b_live_sandbox.py   # Live/still debugger for detectors & identifiers
 │   ├── 04_run_benchmark.py   # Execute 2x4 pipeline permutations
 │   └── 05_generate_plots.py  # Export accuracy/latency & sweep charts
 │
@@ -44,7 +46,7 @@ Visionborn/
 │   │   ├── timer.py          # Stage-wise latency profiler (ms)
 │   │   └── corruptions.py    # Glare, blur, tilt & occlusion sweeps
 │   │
-│   ├── localization/         # Stage 1: Detection & rectification
+│   ├── detection/            # Stage 1: Detection & rectification
 │   │   ├── base.py           # Interface returning rectified crops
 │   │   ├── classical.py      # CLAHE -> Canny -> Contour -> Homography
 │   │   └── yolo_obb.py       # YOLO-OBB inference + angle unskewing

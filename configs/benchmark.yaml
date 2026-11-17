@@ -5,8 +5,8 @@ runtime:
   warmup_frames: 50                # Untimed frames to warm GPU caches before logging ms
   top_k: [1, 5]                    # Metrics evaluated at Top-1 and Top-5
 
-# Localization hyperparameters
-localizers:
+# Detection hyperparameters
+detectors:
   classical:
     clahe_clip_limit: 2.0
     canny_thresholds: [50, 150]
@@ -20,15 +20,19 @@ localizers:
 # Identification hyperparameters
 identifiers:
   ocr:
-    fuzzy_cutoff: 75.0             # Minimum RapidFuzz Levenshtein score (0-100)
+    max_edit_distance: 5           # Max Levenshtein edits for a confident name match
   phash:
     hash_size: 8                   # 8x8 DCT = 64-bit integer fingerprint
     max_hamming_distance: 14
+  # Shared by the "sift" and "orb" identifiers (src/identification/features.py): shortlist
+  # by global descriptor votes, then verify each shortlisted card with Lowe's ratio test +
+  # RANSAC homography
   features:
-    detector_type: "SIFT"          # "SIFT" or "ORB"
     max_keypoints: 500
     lowe_ratio: 0.75
     ransac_reproj_thresh: 5.0
+    min_inliers: 8                 # RANSAC inliers for a card to count as matched
+    shortlist_size: 10             # top-voted cards verified with RANSAC per query
   foundation:
     batch_size: 1                  # 1 for real-time single-frame latency profiling
                                    # Embedding size comes from each model (the DINOv3 ViT-S/16 checkpoint is 384-d)

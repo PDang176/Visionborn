@@ -12,7 +12,7 @@ ocr_regions:
   location_title_box: [0.13, 0.50, 0.87, 0.635]       # Centered between the two stat shields
   location_collector_id_box: [0.0, 0.89, 0.27, 0.985]
 
-# Capture devices (for 03_capture_video.py & live demo)
+# Capture devices (for 03a_capture_video.py & 03b_live_sandbox.py)
 devices:
   usb_webcam_1080p:
     device_index: 0                # OpenCV VideoCapture index

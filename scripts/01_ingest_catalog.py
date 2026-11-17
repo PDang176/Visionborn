@@ -1,164 +1,137 @@
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from urllib.parse import urlparse
+"""Build data/lorcana_cards.db from allCards.json and download each card's reference image.
+
+The cards table holds only what identification needs:
+    id          LorcanaJSON's unique card id
+    simple_name lowercase name + version ("ariel on human legs"), what OCR'd names are matched against
+    image_path  the card's reference image, relative to the project root, in a folder per set
+                (data/images/set1/1_<hash>.jpg, mirroring the image URL)
+"""
+from __future__ import annotations
+
+import argparse
 import json
 import sqlite3
 import sys
-import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import requests
+from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.utils import config
-from src.utils.config import ROOT_DIR
+from src.utils.config import ROOT_DIR, get_config
 
-JSON_PATH = config.path("database", "raw_catalog_json")
-DB_PATH = config.path("database", "sqlite_path")
-IMAGES_DIR = config.path("database", "reference_images_dir")
-# The image host rejects urllib's default User-Agent with 403
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+CONFIG = get_config()
 
+JSON_PATH = CONFIG.path("database", "raw_catalog_json")
+DB_PATH = CONFIG.path("database", "sqlite_path")
+IMAGES_DIR = CONFIG.path("database", "reference_images_dir")
 
-# ── 1. allCards.json -> SQLite ───────────────────────────────────────────────
-def build_db():
-    with open(JSON_PATH, "r", encoding="utf-8") as file:
-        payload = json.load(file)
-        # Target the 'cards' list inside your main object wrapper
-        cards_list = payload.get("cards", [])
-
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-
-    try:
-        # --- SCRIPT SCHEMA DESIGN ---
-        # Rebuild from scratch so re-running always mirrors allCards.json
-        cursor.execute("DROP TABLE IF EXISTS cards")
-        cursor.execute("""
-            CREATE TABLE cards (
-                full_identifier TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                simple_name TEXT,
-                version TEXT,
-                type TEXT,
-                set_code TEXT,
-                number INTEGER,
-                rarity TEXT,
-                inkwell BOOLEAN,
-                strength INTEGER,
-                willpower INTEGER,
-                lore INTEGER,
-                subtypes TEXT,  -- JSON array of strings
-                abilities TEXT, -- JSON array of strings (fullTextSections)
-                flavor_text TEXT,
-                image_url TEXT, -- thumbnail image URL
-                image TEXT      -- local thumbnail path, filled by download_images()
-            )
-        """)
-
-        cursor.execute("CREATE INDEX idx_cards_simple_name ON cards(simple_name)")
-
-        # --- DATA PARSING & PREPARATION ---
-        cards_data = []
-
-        for card in cards_list:
-            cards_data.append((
-                card.get("fullIdentifier"),
-                card.get("name"),
-                card.get("simpleName"),
-                card.get("version"),
-                card.get("type"),
-                card.get("setCode"),
-                card.get("number"),
-                card.get("rarity"),
-                1 if card.get("inkwell") else 0,
-                card.get("strength"),
-                card.get("willpower"),
-                card.get("lore"),
-                json.dumps(card.get("subtypes", []), ensure_ascii=False),
-                # One line per ability: drop the line breaks from the printed card layout
-                json.dumps([s.replace("\n", " ") for s in card.get("fullTextSections") or []],
-                           ensure_ascii=False),
-                (card.get("flavorText") or "").replace("\n", " ") or None,
-                (card.get("images") or {}).get("thumbnail"),
-            ))
-
-        # --- SQL BATCH EXECUTION ---
-        # OR IGNORE keeps the first card when two share a fullIdentifier
-        # (e.g. regional name variants like Moana/Vaiana)
-        cursor.executemany("""
-            INSERT OR IGNORE INTO cards
-            (full_identifier, name, simple_name, version, type, set_code, number, rarity, inkwell,
-             strength, willpower, lore, subtypes, abilities, flavor_text, image_url)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, cards_data)
-
-        conn.commit()
-
-        inserted = cursor.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
-        skipped = len(cards_data) - inserted
-        print(f"Success! Stored {inserted} Lorcana cards ({skipped} duplicate identifiers skipped).")
-
-    except sqlite3.Error as e:
-        print(f"An engine failure occurred during database migration: {e}")
-        conn.rollback()
-    finally:
-        conn.close()
+IMAGE_SIZE = "full"  # key in each card's "images": "full" (~250 KB) or "thumbnail" (~30 KB)
+DOWNLOAD_WORKERS = 8
 
 
-# ── 2. Download thumbnails -> data/images/ ───────────────────────────────────
-def local_path(url):
-    # https://host/images/en/set1/1_<hash>.jpg -> data/images/set1/1_<hash>.jpg
-    parts = urlparse(url).path.split("/")
+def extract_card_fields(raw_card: Dict[str, Any]) -> Optional[Tuple[int, str, str]]:
+    """Return (id, simple_name, image_url), or None if any is missing."""
+    card_id = raw_card.get("id")
+    simple_name = (raw_card.get("simpleName") or "").strip()
+    image_url = ((raw_card.get("images") or {}).get(IMAGE_SIZE) or "").strip()
+    if card_id is None or not simple_name or not image_url:
+        return None
+    return int(card_id), simple_name, image_url
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    """Create a fresh `cards` table, so re-running always mirrors allCards.json."""
+    conn.execute("DROP TABLE IF EXISTS cards")
+    conn.execute(
+        """
+        CREATE TABLE cards (
+            id INTEGER PRIMARY KEY,
+            simple_name TEXT NOT NULL,
+            image_path TEXT NOT NULL
+        )
+        """
+    )
+    # Reprints and enchanted versions share a simple_name, so it is indexed but not unique
+    conn.execute("CREATE INDEX idx_cards_simple_name ON cards(simple_name)")
+
+
+def image_dest(image_url: str) -> Path:
+    """https://host/images/en/set1/1_<hash>.jpg -> data/images/set1/1_<hash>.jpg"""
+    parts = urlparse(image_url).path.split("/")
     return IMAGES_DIR / parts[-2] / parts[-1]
 
 
-def download(url):
-    path = local_path(url)
-    if path.exists() and path.stat().st_size > 0:
-        return url, path, "cached"
+def download_image(session: requests.Session, url: str, dest_path: Path) -> bool:
+    """Download a reference card image unless it is already on disk."""
+    if dest_path.exists() and dest_path.stat().st_size > 0:
+        return True
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = resp.read()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Write to a temp name first so an interrupted run never leaves a partial image
-        tmp = path.with_suffix(".part")
-        tmp.write_bytes(data)
-        tmp.replace(path)
-        return url, path, "downloaded"
-    except Exception as e:
-        return url, None, f"failed: {e}"
+        resp = session.get(url, timeout=30)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        tqdm.write(f"[WARN] Failed to download {url}: {exc}")
+        return False
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    # Write to a temp name first so an interrupted run never leaves a partial image behind
+    tmp_path = dest_path.with_suffix(".part")
+    tmp_path.write_bytes(resp.content)
+    tmp_path.replace(dest_path)
+    return True
 
 
-def download_images():
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        rows = conn.execute(
-            "SELECT full_identifier, image_url FROM cards WHERE image_url IS NOT NULL"
-        ).fetchall()
-        urls = sorted({url for _, url in rows})
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Initialize the card database and download reference card images."
+    )
+    parser.add_argument("--skip-download", action="store_true",
+                        help="Populate SQLite rows without downloading image files.")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="Optional cap on number of cards to ingest (0 = ingest all).")
+    args = parser.parse_args()
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            results = {url: (path, status) for url, path, status in pool.map(download, urls)}
+    if not JSON_PATH.exists():
+        raise FileNotFoundError(f"Catalog JSON not found at '{JSON_PATH}'. Place allCards.json there first.")
 
-        # Store paths relative to the project root (data/images/set1/...) so the db stays portable
-        conn.executemany(
-            "UPDATE cards SET image = ? WHERE full_identifier = ?",
-            [(results[url][0].relative_to(ROOT_DIR).as_posix(), fid) for fid, url in rows if results[url][0]],
-        )
-        conn.commit()
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 
-        failed = [(u, s) for u, (p, s) in results.items() if p is None]
-        new = sum(1 for p, s in results.values() if s == "downloaded")
-        print(f"Images: {new} downloaded, {len(results) - new - len(failed)} already present, {len(failed)} failed.")
-        for u, s in failed[:10]:
-            print(f"  {u}: {s}")
-    finally:
-        conn.close()
+    with JSON_PATH.open("r", encoding="utf-8") as f:
+        payload = json.load(f)
+    raw_cards: List[Dict[str, Any]] = payload["cards"] if isinstance(payload, dict) else payload
+    if args.limit > 0:
+        raw_cards = raw_cards[: args.limit]
 
+    parsed = [fields for fields in map(extract_card_fields, raw_cards) if fields is not None]
+    print(f"{len(parsed)} of {len(raw_cards)} cards have an id, simple name and image.")
 
-def main():
-    build_db()
-    download_images()
+    if args.skip_download:
+        downloaded = [True] * len(parsed)
+    else:
+        session = requests.Session()
+        with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+            jobs = pool.map(lambda c: download_image(session, c[2], image_dest(c[2])), parsed)
+            downloaded = list(tqdm(jobs, total=len(parsed), desc="Downloading images"))
+
+    # Store paths relative to the project root so the database stays portable
+    rows_to_insert = [
+        (card_id, simple_name, image_dest(image_url).relative_to(ROOT_DIR).as_posix())
+        for (card_id, simple_name, image_url), ok in zip(parsed, downloaded) if ok
+    ]
+
+    with sqlite3.connect(DB_PATH) as conn:
+        init_schema(conn)
+        conn.executemany("INSERT INTO cards (id, simple_name, image_path) VALUES (?, ?, ?)",
+                         rows_to_insert)
+    conn.close()
+
+    failed = len(parsed) - len(rows_to_insert)
+    print(f"Initialized '{DB_PATH.relative_to(ROOT_DIR).as_posix()}' with {len(rows_to_insert)} cards"
+          f"{f' ({failed} skipped: image download failed)' if failed else ''}.")
 
 
 if __name__ == "__main__":
