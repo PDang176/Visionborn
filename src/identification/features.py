@@ -13,6 +13,9 @@ from src.utils.config import get_config
 from src.utils.db import CardDatabase
 
 ALGORITHMS = ("sift", "orb")
+# shortlist:  FAISS vote shortlist, then RANSAC on the top cards (needs .pkl + .faiss + .ids.npy)
+# exhaustive: ratio test + RANSAC against every card, the original approach (needs only the .pkl)
+SEARCH_MODES = ("shortlist", "exhaustive")
 
 
 def create_detector(algorithm: str, max_keypoints: int) -> cv2.Feature2D:
@@ -71,12 +74,15 @@ class FeatureIdentifier(BaseIdentifier):
     Workflow:
       1. Resizes the rectified crop to camera.yaml's size (as the index was built) and detects
          up to max_keypoints SIFT/ORB keypoints.
-      2. Shortlist: every query descriptor finds its nearest neighbour among ALL reference
-         descriptors (one global FAISS index, prebuilt by 02_build_indices.py) and votes for
-         that neighbour's card; the
-         shortlist_size most-voted cards go on. Matching each of the 3,365 cards one by one
-         would take ~2.5 s (brute force) to ~26 s (a FLANN index per card) per query.
-      3. Verification, per shortlisted card: k=2 matching + Lowe's ratio test, then a RANSAC
+      2. Candidates, by search mode (benchmark.yaml's features.search, or the `search` argument):
+           shortlist:  every query descriptor finds its nearest neighbour among ALL reference
+                       descriptors (one global FAISS index, prebuilt by 02_build_indices.py)
+                       and votes for that neighbour's card; the shortlist_size most-voted
+                       cards go on.
+           exhaustive: every card goes on. Very slow (measured median ~8-10 s per query for
+                       ORB, ~13-21 s for SIFT, on CPU), but it needs only the .pkl and is the
+                       baseline the shortlist approximates.
+      3. Verification, per candidate card: k=2 matching + Lowe's ratio test, then a RANSAC
          homography; cards are ranked by RANSAC inlier count.
     """
 
@@ -92,7 +98,9 @@ class FeatureIdentifier(BaseIdentifier):
         benchmark_cfg: Optional[Dict[str, Any]] = None,
         algorithm: str = "sift",
         camera_cfg: Optional[Dict[str, Any]] = None,
+        search: Optional[str] = None,
     ) -> None:
+        """search overrides benchmark.yaml's features.search ("shortlist" or "exhaustive")."""
         cfg = get_config()
         paths_cfg = paths_cfg or cfg.paths
         benchmark_cfg = benchmark_cfg or cfg.benchmark
@@ -113,6 +121,9 @@ class FeatureIdentifier(BaseIdentifier):
         self.min_inliers = int(algo_cfg["min_inliers"])
         self.shortlist_size = int(algo_cfg["shortlist_size"])
         self.index_nprobe = int(algo_cfg["index_nprobe"])
+        self.search = (search or algo_cfg["search"]).lower()
+        if self.search not in SEARCH_MODES:
+            raise ValueError(f"Unsupported search mode: {self.search!r} (expected one of {SEARCH_MODES})")
 
         rect = camera_cfg["rectification"]
         self.target_size = (int(rect["target_width"]), int(rect["target_height"]))
@@ -126,7 +137,9 @@ class FeatureIdentifier(BaseIdentifier):
         self.index_path = indices_dir / paths_cfg["indices"][self.algorithm]
         self.global_index_path = indices_dir / paths_cfg["indices"][f"{self.algorithm}_faiss"]
         self.reference_ids, self.reference_pts, self.reference_desc = self._load_index()
-        self.global_index, self.descriptor_owner = self._load_global_index()
+        # Exhaustive search never touches the global index, so it isn't loaded (or required)
+        self.global_index, self.descriptor_owner = (
+            self._load_global_index() if self.search == "shortlist" else (None, None))
 
     # ── Setup ────────────────────────────────────────────────────────────────
 
@@ -189,58 +202,65 @@ class FeatureIdentifier(BaseIdentifier):
         return keypoints, descriptors
 
     def identify(self, rectified_crop: np.ndarray, top_k: int = 5) -> IdentificationResult:
-        """Shortlist cards by descriptor votes, then rank them by RANSAC inliers.
+        """Pick candidate cards (shortlist or every card), then rank them by RANSAC inliers.
 
         Only cards with at least min_inliers inliers are returned. Scores are
         min(1, inliers / 50). metadata["confident"] is True when any card verified.
         """
         query_kp, query_desc = self.extract_query_features(rectified_crop)
-        metadata: Dict[str, Any] = {"keypoints": len(query_kp), "confident": False}
+        metadata: Dict[str, Any] = {"keypoints": len(query_kp), "search": self.search, "confident": False}
         if query_desc is None or len(query_kp) < 4:
             return IdentificationResult(metadata=metadata)
 
-        # 1. Shortlist: nearest reference descriptor per query descriptor votes for its card
-        _, nearest = self.global_index.search(query_desc, 1)
-        nearest = nearest[:, 0]
-        votes = np.bincount(self.descriptor_owner[nearest[nearest >= 0]],
-                            minlength=len(self.reference_ids))
-        shortlist = [int(i) for i in np.argsort(-votes, kind="stable")[:self.shortlist_size]
-                     if votes[i] > 0]
+        # 1. Candidates
+        if self.search == "shortlist":
+            # Nearest reference descriptor per query descriptor votes for its card
+            _, nearest = self.global_index.search(query_desc, 1)
+            nearest = nearest[:, 0]
+            votes = np.bincount(self.descriptor_owner[nearest[nearest >= 0]],
+                                minlength=len(self.reference_ids))
+            candidates = [int(i) for i in np.argsort(-votes, kind="stable")[:self.shortlist_size]
+                          if votes[i] > 0]
+        else:
+            candidates = range(len(self.reference_ids))
 
-        # 2. Verify each shortlisted card geometrically
+        # 2. Verify each candidate geometrically
         query_pts = np.float32([kp.pt for kp in query_kp])
-        verified = []  # (inliers, votes, card position)
-        for pos in shortlist:
-            inliers = self._ransac_inliers(query_pts, query_desc, pos)
+        verified = []  # (inliers, ratio-test matches, card position)
+        for pos in candidates:
+            inliers, good = self._ransac_inliers(query_pts, query_desc, pos)
             if inliers >= self.min_inliers:
-                verified.append((inliers, int(votes[pos]), pos))
+                verified.append((inliers, good, pos))
 
-        # Highest inlier count first; votes break ties
+        # Highest inlier count first; ratio-test matches break ties
         verified.sort(key=lambda v: (v[0], v[1]), reverse=True)
         verified = verified[:top_k]
         metadata.update({
             "inliers": [v[0] for v in verified],
-            "votes": [v[1] for v in verified],
+            "good_matches": [v[1] for v in verified],
             "confident": bool(verified),
         })
+        if self.search == "shortlist":
+            metadata["votes"] = [int(votes[v[2]]) for v in verified]
         return IdentificationResult(
             predicted_ids=[self.reference_ids[pos] for _, _, pos in verified],
             scores=[min(1.0, inliers / self.FULL_SCORE_INLIERS) for inliers, _, _ in verified],
             metadata=metadata,
         )
 
-    def _ransac_inliers(self, query_pts: np.ndarray, query_desc: np.ndarray, pos: int) -> int:
-        """k=2 matches + Lowe's ratio test against one reference card, then RANSAC inliers."""
+    def _ransac_inliers(self, query_pts: np.ndarray, query_desc: np.ndarray, pos: int) -> Tuple[int, int]:
+        """k=2 matches + Lowe's ratio test against one reference card, then RANSAC.
+        Returns (inliers, ratio-test survivors)."""
         ref_desc = self.reference_desc[pos]
         if len(ref_desc) < 2:
-            return 0
+            return 0, 0
         good = [pair[0] for pair in self.matcher.knnMatch(query_desc, ref_desc, k=2)
                 if len(pair) == 2 and pair[0].distance < self.lowe_ratio * pair[1].distance]
         if len(good) < self.MIN_GOOD_MATCHES:
-            return 0
+            return 0, len(good)
 
         src_pts = query_pts[[m.queryIdx for m in good]].reshape(-1, 1, 2)
         dst_pts = self.reference_pts[pos][[m.trainIdx for m in good]].reshape(-1, 1, 2)
         # RANSAC homography geometric verification
         _, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, self.ransac_reproj_thresh)
-        return int(mask.sum()) if mask is not None else 0
+        return (int(mask.sum()) if mask is not None else 0), len(good)

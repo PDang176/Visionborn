@@ -131,31 +131,45 @@ def build_features_index(
 def build_faiss_index(
     db: CardDatabase, cfg: ProjectConfig, model_name: str, output_path: Path
 ) -> None:
-    """Extracts DINOv3 or RADIO foundation embeddings and builds a FAISS index."""
+    """Embeds every reference card with DINOv3 or RADIO and saves an exact cosine FAISS index
+    (.faiss), its row -> card id mapping (.ids.npy) and the settings it was built with
+    (.meta.json), which the identifier checks against the config on load."""
+    import json
+
     import faiss
 
-    from src.identification.foundation import FoundationIdentifier
+    # The identifier embeds queries and builds the index with the same code, so both sides agree
+    from src.identification.foundation import FoundationIdentifier, build_embedding_index, meta_path
 
-    identifier = FoundationIdentifier(db, cfg.paths, cfg.benchmark, model_name=model_name)
-    embeddings, ids = [], []
+    identifier = FoundationIdentifier(db, cfg.paths, cfg.benchmark, model_name=model_name,
+                                      camera_cfg=cfg.camera, load_index=False)
+    embeddings, ids, batch = [], [], []
+
+    def flush() -> None:
+        embeddings.append(identifier.extract_embeddings([crop for _, crop in batch]))
+        ids.extend(rec.id for rec, _ in batch)
+        batch.clear()
+
     for rec, crop in iter_reference_crops(db, cfg, model_name.upper()):
-        embeddings.append(identifier.extract_embedding(crop))
-        ids.append(rec.id)
+        batch.append((rec, crop))
+        if len(batch) == identifier.build_batch_size:
+            flush()
+    if batch:
+        flush()
 
     if not embeddings:
         raise RuntimeError(f"No embeddings extracted for {model_name}. Check reference images.")
 
-    matrix = np.vstack(embeddings).astype("float32")
-    # Inner product equals cosine similarity once vectors are L2-normalized
-    faiss.normalize_L2(matrix)
-    index = faiss.IndexFlatIP(matrix.shape[1])
-    index.add(matrix)
+    index = build_embedding_index(np.vstack(embeddings))
     faiss.write_index(index, str(output_path))
 
-    # Save the aligned primary keys mapping (row i of the index is card ids[i])
+    # Row i of the index is card ids[i]
     ids_path = output_path.with_suffix(".ids.npy")
     np.save(ids_path, np.array(ids, dtype=np.int32))
-    print(f"Saved {model_name.upper()} FAISS index: {output_path} and {ids_path} ({len(ids)} vectors)")
+    with open(meta_path(output_path), "w", encoding="utf-8") as f:
+        json.dump(identifier.index_settings(index.d), f, indent=2)
+    print(f"Saved {model_name.upper()} FAISS index: {output_path} and {ids_path} "
+          f"({len(ids)} vectors, {index.d}-d)")
 
 
 def foundation_implemented() -> Optional[str]:

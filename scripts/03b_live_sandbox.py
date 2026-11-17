@@ -40,7 +40,7 @@ from src.utils.config import ProjectConfig, load_project_config
 from src.utils.db import CardDatabase
 
 DETECTORS = ["classical", "yolo_obb"]
-IDENTIFIERS = ["ocr", "phash", "sift", "orb", "dinov3", "radio"]
+IDENTIFIERS = ["ocr", "phash", "sift", "orb", "sift_exhaustive", "orb_exhaustive", "dinov3", "radio"]
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
 
 DETECT_WIDTH = 960  # classical detector searches a copy this wide; cards are still cut at full res
@@ -96,9 +96,12 @@ def build_identifier(
     if name == "phash":
         from src.identification.phash import PHashIdentifier
         return PHashIdentifier(db, cfg.paths, cfg.benchmark)
-    if name in ("sift", "orb"):
+    if name in ("sift", "orb", "sift_exhaustive", "orb_exhaustive"):
+        # <algorithm>_exhaustive matches every card instead of using the FAISS shortlist
         from src.identification.features import FeatureIdentifier
-        return FeatureIdentifier(db, cfg.paths, cfg.benchmark, algorithm=name)
+        algorithm, _, exhaustive = name.partition("_")
+        return FeatureIdentifier(db, cfg.paths, cfg.benchmark, algorithm=algorithm,
+                                 search="exhaustive" if exhaustive else "shortlist")
     if name in ("dinov3", "radio"):
         from src.identification.foundation import FoundationIdentifier
         return FoundationIdentifier(db, cfg.paths, cfg.benchmark, model_name=name)

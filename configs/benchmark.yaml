@@ -24,10 +24,11 @@ identifiers:
   phash:
     hash_size: 8                   # 8x8 DCT = 64-bit integer fingerprint
     max_hamming_distance: 14
-  # Shared by the "sift" and "orb" identifiers (src/identification/features.py): shortlist
-  # by global descriptor votes, then verify each shortlisted card with Lowe's ratio test +
-  # RANSAC homography
+  # Shared by the "sift" and "orb" identifiers (src/identification/features.py): pick
+  # candidate cards (a shortlist by global descriptor votes, or every card), then verify each
+  # with Lowe's ratio test + RANSAC homography
   features:
+    search: shortlist              # shortlist (FAISS votes, fast) or exhaustive (every card, needs only the .pkl)
     max_keypoints: 500
     lowe_ratio: 0.75
     ransac_reproj_thresh: 5.0
@@ -35,9 +36,21 @@ identifiers:
     shortlist_size: 10             # top-voted cards verified with RANSAC per query
     index_nlist: 4096              # IVF clusters in the global descriptor index (set at build time)
     index_nprobe: 2                # clusters searched per query descriptor (2 matched 8 for accuracy, 10x faster)
+  # Shared by the "dinov3" and "radio" identifiers (src/identification/foundation.py): one
+  # global embedding per card, ranked by cosine similarity against a FAISS index
   foundation:
     batch_size: 1                  # 1 for real-time single-frame latency profiling
-                                   # Embedding size comes from each model (the DINOv3 ViT-S/16 checkpoint is 384-d)
+    build_batch_size: 16           # crops per forward pass when 02_build_indices.py embeds the catalog
+    # Per-model input size the rectified crop is resized to. Embedding size comes from each
+    # model (DINOv3 ViT-S/16: 384-d CLS token; RADIOv2.5-B: concatenated teacher summaries)
+    dinov3:
+      input_width: 224             # the card-tuned checkpoint was trained on square 224x224 inputs
+      input_height: 224
+      min_similarity: 0.80         # Top-1 cosine needed to count as confident
+    radio:
+      input_width: 320             # multiples of 16 (RADIO's patch size) at the card's 0.716 aspect
+      input_height: 448
+      min_similarity: 0.80
 
 # Visual degradation sweep levels (Section 6.4.4)
 corruption_sweeps:

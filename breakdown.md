@@ -2,10 +2,11 @@
 
 # Visionborn pipeline breakdown
 
-How each stage of the card-recognition pipeline works, what it needs, and how fast and accurate it is on this machine.
+This document covers how each card-recognition pipeline runs, which files it creates and uses, how its output is scored, and how the pipelines compare on speed and accuracy on this machine.
 
-**Measured on:** AMD Ryzen (Zen 3), 12 threads, CPU only. torch is the CPU build; the RTX 3060 Ti is unused. Python 3.14, OpenCV 5.0.
-**Measured with:** reference scans shrunk to a given card height, then rectified back to 360×503 (simulating a card that many pixels tall in a 1080p frame), plus a synthetic 1080p table of 5 cards run through the detector. These are clean images: no glare, blur, sleeves or perspective tilt. Real webcam footage will score lower; that is what `04_run_benchmark.py` and the corruption sweeps are for.
+**Measured on:** AMD Ryzen (Zen 3), 12 threads, **CPU only**. torch is `2.15.0+cpu`, so the RTX 3060 Ti is unused. Python 3.14, OpenCV 5.0, FAISS 1.16. Measured 2026-11-17.
+
+**Measured with:** 150 reference cards (every ~22nd non-location card). Each card was shrunk to a given height and then rectified back to 360×503, which simulates a card that many pixels tall in a 1080p frame. A synthetic 1080p table of 5 cards was also run through the detector. These images are clean: no glare, blur, sleeves or perspective tilt. Real webcam footage will score lower; measuring that is the job of `04_run_benchmark.py` and the corruption sweeps (not written yet, §8).
 
 ---
 
@@ -18,200 +19,361 @@ camera frame (1920x1080)
   -> CardDatabase             id -> simple_name, image_path                      (src/utils/db.py)
 ```
 
-Every detector returns `DetectedCard`s (`src/detection/base.py`) and every identifier returns an `IdentificationResult` (`src/identification/base.py`), so any detector can be paired with any identifier.
+Every detector returns `DetectedCard`s (`src/detection/base.py`) and every identifier returns an `IdentificationResult` (`src/identification/base.py`), so any detector can be paired with any identifier. A full pipeline is therefore **detector + identifier**, for example `classical + orb`.
 
-| Stage | Option | Status | Time |
+| Stage | Option | Status | Time per card (median) |
 | --- | --- | --- | --- |
 | Detector | `classical` | Done | ~8 ms per frame |
 | Detector | `yolo_obb` | Not written | — |
-| Identifier | `ocr` | Done | ~110 ms per card |
-| Identifier | `phash` | Done | ~1 ms per card |
-| Identifier | `sift` | Done | ~90 ms per card |
-| Identifier | `orb` | Done | ~30 ms per card |
-| Identifier | `dinov3`, `radio` | Not written | — |
+| Identifier | `phash` | Done | ~1 ms |
+| Identifier | `orb` | Done | ~30 ms |
+| Identifier | `dinov3` | Done | ~44 ms |
+| Identifier | `sift` | Done | ~80–105 ms |
+| Identifier | `ocr` | Done | ~110 ms |
+| Identifier | `radio` | Done | ~365 ms |
+| Identifier | `orb_exhaustive` | Done (baseline) | ~8 s |
+| Identifier | `sift_exhaustive` | Done (baseline) | ~14–20 s |
 
-At 30 fps a frame has a **33 ms budget**. Only the detector and pHash fit inside it, which is why `03b_live_sandbox.py` identifies in a background process and reuses the latest labels between passes.
+At 30 fps, each frame has a **33 ms budget**. Only the detector and pHash fit within it, so `03b_live_sandbox.py` identifies in a background process and reuses the latest labels between passes (§7).
 
 ---
 
-## 2. Setup scripts
+## 2. Files: what exists and what it does
+
+### 2.1 Scripts (`scripts/`), run in order
+
+| File | What it does | Creates |
+| --- | --- | --- |
+| `01_ingest_catalog.py` | Reads the card catalog JSON, downloads every card image and writes the SQLite catalog | `data/lorcana_cards.db`, `data/images/<set>/*.jpg` |
+| `02_build_indices.py` | Turns every reference image into the lookup index each identifier searches (`--index phash/sift/orb/dinov3/radio/all`) | everything in `data/indices/` (§2.4) |
+| `03a_capture_video.py` | Records evaluation footage. **Commented out** until it is reworked for the new pipeline | — |
+| `03b_live_sandbox.py` | Live (webcam) or still-image debugger: `--mode detector / identifier / full` | nothing (on-screen only) |
+| `04_run_benchmark.py` | Planned benchmark harness. **Empty** | planned: `results/raw_logs/`, `results/summary_tables/` |
+| `05_generate_plots.py` | Planned accuracy, latency and sweep charts. **Empty** | planned: `results/figures/` |
+
+### 2.2 Library code (`src/`)
+
+| File | What it does |
+| --- | --- |
+| `detection/base.py` | `BaseDetector` interface and the `DetectedCard(rectified_crop, quad_points, confidence, metadata)` output |
+| `detection/classical.py` | `ClassicalDetector`: CLAHE + Canny + contour filtering + perspective warp (§4) |
+| `detection/yolo_obb.py` | Planned learned detector. **Empty** |
+| `identification/base.py` | `BaseIdentifier` interface and the `IdentificationResult(predicted_ids, scores, metadata)` output; `top1_id` and `top1_score` helpers |
+| `identification/ocr.py` | `OCRIdentifier`: reads the name banner with RapidOCR and fuzzy-matches it against card names |
+| `identification/phash.py` | `PHashIdentifier`: 64-bit perceptual hash plus Hamming-distance search |
+| `identification/features.py` | `FeatureIdentifier(algorithm="sift"/"orb", search="shortlist"/"exhaustive")`: keypoints, FAISS shortlist, RANSAC verification. Also holds `create_detector` and `build_global_index`, which `02_build_indices.py` reuses so queries and the index always match |
+| `identification/foundation.py` | `FoundationIdentifier(model_name="dinov3"/"radio")`: ViT embedding plus exact cosine search. Also holds `build_embedding_index` and `meta_path`, which `02_build_indices.py` reuses |
+| `utils/config.py` | Loads the three YAML configs; `ProjectConfig.path()` / `resolve_path()` resolve paths against the repo root |
+| `utils/db.py` | `CardDatabase`: loads the whole SQLite catalog into memory, read-only. Provides `get_by_id`, `get_by_name`, `all_records`, `resolve_image_path` |
+| `evaluation/harness.py`, `evaluation/metrics.py`, `utils/corruptions.py`, `utils/device.py`, `utils/timer.py` | Planned. **Empty** |
+
+### 2.3 Configs (`configs/`)
+
+| File | Holds |
+| --- | --- |
+| `paths.yaml` | Database, image, index and model paths, plus the index file names |
+| `benchmark.yaml` | Runtime device/fp16, detector settings and every identifier's thresholds (§5), plus corruption sweep levels |
+| `camera.yaml` | Rectified size (360×503, aspect 0.7159), OCR crop boxes and camera profiles (`usb_webcam_1080p`, `iphone_16`) |
+
+### 2.4 Generated data (not in git)
+
+| File | Made by | Size | Used by |
+| --- | --- | --- | --- |
+| `data/allCards.json` | downloaded by hand | — | `01` (input) and tests (card types) |
+| `data/lorcana_cards.db` | `01` | — | everything: `cards(id, simple_name, image_path)` |
+| `data/images/<set>/<number>_<sha1>.jpg` | `01` | 948 MB | `02`, tests |
+| `data/indices/phash_table.npz` | `02 --index phash` | 41 KB | `phash`: ids plus a 64-bit hash per card |
+| `data/indices/sift.pkl` | `02 --index sift` | 263 MB | `sift`, `sift_exhaustive`: keypoints and 128-byte descriptors per card (RANSAC) |
+| `data/indices/sift.faiss` + `sift.ids.npy` | `02 --index sift` | 231 + 7 MB | `sift` shortlist: IVF index over all ~1.68 M descriptors, plus row → card id |
+| `data/indices/orb.pkl` | `02 --index orb` | 101 MB | `orb`, `orb_exhaustive`: keypoints and 32-byte binary descriptors per card |
+| `data/indices/orb.faiss` + `orb.ids.npy` | `02 --index orb` | 67 + 7 MB | `orb` shortlist: binary IVF index, plus row → card id |
+| `data/indices/dinov3.faiss` + `.ids.npy` + `.meta.json` | `02 --index dinov3` | 5.2 MB | `dinov3`: 3,365 × 384-d embeddings, exact inner product |
+| `data/indices/radio.faiss` + `.ids.npy` + `.meta.json` | `02 --index radio` | 31 MB | `radio`: 3,365 × 2304-d embeddings, exact inner product |
+
+Every index records the settings it was built with: the `.npz` stores `hash_size`, the `.pkl` header stores detector, keypoints and size, and `.meta.json` stores model, input size, target size and dim. On load, an identifier compares those settings with the current config. If they don't match, it refuses to load and names the `02_build_indices.py` command that rebuilds the index.
+
+### 2.5 Models (`models/`)
+
+| Path | What | Used by |
+| --- | --- | --- |
+| `det.onnx`, `cls.onnx`, `rec.onnx` | RapidOCR text detection, angle classification and recognition (16 MB total) | `ocr` |
+| `dinov3/` | DINOv3 ViT-S/16 (86 MB), fine-tuned for MTG/Pokémon card retrieval with augmentations (blur, perspective, color). 224×224 input, 384-d CLS embedding | `dinov3` |
+| `radio/` | NVIDIA RADIOv2.5-B (393 MB) plus its own model code (`hf_model.py` etc.). General-purpose, not card-tuned | `radio` |
+| `yolo_obb_best.pt` | Planned YOLO OBB weights. **Missing** | `yolo_obb` |
+
+### 2.6 Tests (`tests/`)
+
+| File | Checks |
+| --- | --- |
+| `test_db.py` | Catalog loads deterministically and read-only; records are complete and immutable; lookups work; every image exists |
+| `test_ocr_crops.py` | OCR reads an exact reference crop; the title box lines up in every set and for locations (writes `results/test_ocr_crops/name_crops.png`); ≥90% Top-1 at 503 and 300 px |
+| `test_homography.py`, `test_indices.py` | Commented out until reworked |
+| `test_corruptions.py` | Empty |
+
+---
+
+## 3. Setup pipeline
 
 ### `01_ingest_catalog.py`: catalog → database + images
 
-1. Reads `data/allCards.json` (path from `paths.yaml`).
+1. Reads `data/allCards.json`.
 2. Keeps each card's `id`, `simpleName` and full-size image URL.
-3. Downloads the images (8 at a time, skipping ones already on disk) to `data/images/<set>/<number>_<sha1>.jpg`. The filename is the server's own, and the hash is the SHA-1 of the image.
-4. Writes `data/lorcana_cards.db` with one table: `cards(id, simple_name, image_path)`.
+3. Downloads the images, 8 at a time, skipping ones already on disk.
+4. Writes `data/lorcana_cards.db` with the single table `cards(id, simple_name, image_path)`.
 
-Result: 3,365 cards (one card's image returns 404 Not Found on the server), 2,652 distinct names, 948 MB of images. A full run with images already present takes a few seconds; a first download takes several minutes.
+Result: 3,365 cards (one image returns 404 Not Found on the server) and 2,652 distinct names. A re-run with images present takes a few seconds; a first download takes several minutes.
 
 ### `02_build_indices.py`: reference images → lookup indices
 
-Every reference scan is resized to 360×503 first, so each index describes exactly what the detector hands identifiers. Settings come from `benchmark.yaml`; files go in `database.indices_dir` (`data/indices/`).
+Every reference scan is first resized to 360×503, so each index describes exactly what the detector hands identifiers. Location scans are already portrait (sideways), matching the detector's warp, so they are used as-is.
 
-| `--index` | Files | Size | Build time |
-| --- | --- | --- | --- |
-| `phash` | `phash_table.npz` | 41 KB | ~10 s |
-| `sift` | `sift.pkl` + `sift.faiss` + `sift.ids.npy` | 263 + 231 + 7 MB | ~1.5 min |
-| `orb` | `orb.pkl` + `orb.faiss` + `orb.ids.npy` | 101 + 67 + 7 MB | ~1 min |
-| `dinov3`, `radio` | `<model>.faiss` + `<model>.ids.npy` | — | Skipped until `foundation.py` exists |
-
-Each index records the settings it was built with. Identifiers refuse a mismatched index and say which command rebuilds it.
+| `--index` | What it computes per card | Build time |
+| --- | --- | --- |
+| `phash` | 64-bit DCT hash | ~10 s |
+| `sift` | ≤500 SIFT keypoints, then trains and fills an IVF-4096 8-bit scalar-quantized index | ~1.5 min |
+| `orb` | ≤500 ORB keypoints, then trains and fills a binary IVF-4096 index | ~1 min |
+| `dinov3` | 384-d CLS embedding, batches of 16 | not timed (≈ 3,365 × ~40 ms on CPU) |
+| `radio` | 2304-d summary embedding, batches of 16 | not timed (≈ 3,365 × ~350 ms on CPU, so tens of minutes) |
 
 ---
 
-## 3. Stage 1: detectors
+## 4. Stage 1: detectors
 
 ### `classical`: contour detector (`src/detection/classical.py`)
 
-#### How it works
+#### How it runs
 
 1. Shrinks the frame to 960 px wide for the search. Cards are still cut from the full-resolution frame.
-2. CLAHE (local contrast equalization) on the LAB lightness channel, to even out table lighting.
+2. Applies CLAHE (local contrast equalization) to the LAB lightness channel.
 3. Gaussian blur → grayscale → Canny edges, plus a dilated-then-eroded copy that bridges small gaps in outlines.
-4. Contours from both edge maps, each fitted with a minimum-area rotated rectangle and filtered by:
-   - area: at least 1% of the frame, at most 90%;
-   - aspect ratio: within 0.15 of 63 mm ÷ 88 mm ≈ 0.716;
-   - rectangularity: at least 0.9 (convex hull area ÷ rectangle area).
-5. A card produces several nested outlines; the largest is kept and anything centred inside it is dropped.
-6. Corners are ordered TL, TR, BR, BL. A sideways card (exerted, or a location) has its corners rotated so the warp turns it upright. Then a perspective warp to 360×503.
+4. Fits a minimum-area rotated rectangle to each contour and keeps it only if:
+   - its area is 1–90% of the frame;
+   - its aspect ratio is within 0.15 of 0.716;
+   - its rectangularity is at least 0.9.
+5. Keeps the largest of each set of nested outlines.
+6. Orders the corners TL, TR, BR, BL (rotating sideways cards upright), then applies a perspective warp to 360×503.
 
 **Output:** `DetectedCard(rectified_crop, quad_points, confidence=1.0, metadata={bbox, area_ratio, rectangularity})`, largest card first.
 
-**Time:** ~8 ms per 1080p frame with the 960 px search (~24 ms without it). Time grows only slightly with the number of cards.
+**Time:** ~8 ms per 1080p frame (~24 ms without the 960 px search). The time barely changes with the number of cards.
 
-**Config:** `benchmark.yaml → detectors.classical` (CLAHE clip limit, Canny thresholds, minimum area, aspect tolerance) and `camera.yaml → rectification` (output size).
+**Scoring:** none yet. `confidence` is always 1.0. Detector accuracy (IoU against labelled corners, recall) belongs in the planned harness.
 
-#### Known limits
+#### Limits
 
-- Needs a plain, contrasting background. Cards touching each other or on busy wood grain can merge or be missed.
-- On small cards (~180 px tall), the fitted outline can include a few pixels of table. That shifts pHash noticeably (see §4.2).
-- `confidence` is always 1.0; a contour detector has no score.
+- It needs a plain, contrasting background. Touching cards or busy wood grain can merge or be missed.
+- On small cards (~180 px tall), the outline can include a few pixels of table. That shifts pHash noticeably.
 
-### `yolo_obb`: learned oriented-box detector (`src/detection/yolo_obb.py`, not written)
+### `yolo_obb` (not written)
 
-Planned: an Ultralytics YOLO oriented-bounding-box model (`models/yolo_obb_best.pt`), producing the same `DetectedCard` output. It needs trained weights and a CUDA build of torch to be fast.
+This is planned as an Ultralytics YOLO oriented-box model with the same `DetectedCard` output. It needs trained weights, and a CUDA build of torch to be fast.
 
 ---
 
-## 4. Stage 2: identifiers
+## 5. Stage 2: identifiers, and how each is scored
 
-Results on 150 reference cards (locations excluded), at three simulated card heights in a 1080p frame. "Confident & wrong" means the identifier said it was sure and was wrong, which is the worst failure for live use.
+All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
 
-| Identifier | Top-1 @ 503 / 300 / 180 px | Top-5 @ 180 px | Confident & wrong @ 180 px | Median (p95) per card | Start-up | 5-card table via detector |
-| --- | --- | --- | --- | --- | --- | --- |
-| `ocr` | 99.3% / 98.0% / 48.6% | 73.0% | 3.4% | 110 ms (250 ms) | <1 s | 5/5, 517 ms |
-| `phash` | 100% / 100% / 100% | 100% | 0% | 1 ms (1 ms) | <0.1 s | 5/5, 5 ms |
-| `sift` | 100% / 100% / 100% | 100% | 0% | 90 ms (200 ms) | 0.7 s | 5/5, 717 ms |
-| `orb` | 100% / 100% / 100% | 100% | 0% | 30 ms (75 ms) | 0.3 s | 5/5, 278 ms |
+- `predicted_ids`: up to `top_k` card ids, best first.
+- `scores`: one number per id in [0, 1], higher is better. **The formula is different for every identifier, so scores are not comparable across identifiers.**
+- `metadata["confident"]`: the identifier's own yes/no on whether Top-1 can be trusted. The sandbox draws Top-1 green when true and orange with "?" when false.
 
-"Top-1" compares **names**. Reprints share a name and often identical art, so no identifier can reliably tell printings apart (pHash picked the exact printing ~96% of the time).
-
-### 4.1 `ocr`: read the name (`src/identification/ocr.py`)
-
-#### How it works
-
-1. Crops the name banner: `camera.yaml → ocr_regions.title_box` (`location_title_box` for locations).
-2. Upscales 3× and adds a 15 px border, because small text near an edge is often missed otherwise.
-3. RapidOCR (local ONNX models in `models/`) runs text detection, angle classification and recognition. The text detector's input is capped at 960 px, which reads names 5× faster.
-4. Cleans the text into the catalog's `simple_name` format: drops the cost/strength digits, lowercases, strips accents, keeps `a-z 0-9 ' & * -`. For example, `ARIEL 3 4 On Human Legs` → `ariel on human legs`.
-5. Ranks catalog names by Levenshtein edit distance (characters changed). If only the start of a name was read (the version subtitle was lost), it is also compared with that many leading words, at a cost of +1 edit. That matches `tanana` to `tanana wise woman` instead of `tangle`.
-6. **Confident** when the best match is within `max_edit_distance` (5) edits and no other card ties it.
-
-**Time:** ~107 ms of the ~110 ms is RapidOCR; matching is ~2 ms.
-
-**Strengths:** no index to build, robust to art, glare on the art, and crop edges. It reads only the banner.
-
-#### Weaknesses
-
-- Fails when the card is small: below ~250 px tall in the frame, the version subtitle becomes unreadable. A bare name ties all versions of that character (24 Donald Ducks), shown as "?".
-- A few special full-art frames (some `challenge2`, `cc1`) print the name below the title box.
-- Can't tell reprints apart (same name).
-
-### 4.2 `phash`: whole-card perceptual hash (`src/identification/phash.py`)
-
-#### How it works
-
-1. Resizes the crop to 360×503 and converts to grayscale.
-2. Perceptual hash: shrink, take a DCT (a frequency transform), and keep the sign of the low-frequency coefficients against their median. That gives an 8×8 = 64-bit fingerprint (`hash_size: 8`).
-3. Hamming distance (bits that differ) to all 3,365 reference hashes in one vectorized NumPy operation.
-4. Ranked by distance; score = 1 − distance ÷ 64.
-5. **Confident** when the best distance ≤ `max_hamming_distance` (14).
-
-**Time:** ~1 ms per card. The index is 41 KB and loads instantly.
-
-**Strengths:** by far the fastest, and independent of text size.
-
-#### Weaknesses
-
-- **Sensitive to crop alignment.** It hashes the whole card, so a few pixels of table in the crop change the hash. A 180 px card cut 7 px too wide by the detector moved 12 bits and matched the wrong card. In a 4-card live simulation, it once matched a wrong card at exactly the 14-bit limit, labelled confident.
-- Will also be sensitive to glare, sleeves and lighting changes that alter the overall image.
-- Reprints with the same art have identical hashes.
-
-### 4.3 `sift` and `orb`: local keypoints + geometric verification (`src/identification/features.py`)
-
-One class, `FeatureIdentifier(algorithm="sift" | "orb")`, sharing the `benchmark.yaml → identifiers.features` block (as DINOv3 and RADIO will share `foundation`).
-
-#### How it works
-
-1. Resizes the crop to 360×503, converts to grayscale, and detects up to `max_keypoints` (500) keypoints:
-   - SIFT: 128-number float descriptors, compared by L2 distance;
-   - ORB: 256-bit binary descriptors, compared by Hamming distance.
-2. **Shortlist.** Each query descriptor looks up its nearest neighbour among all ~1.68 M reference descriptors in a prebuilt FAISS index (`sift.faiss` / `orb.faiss`). Each neighbour votes for its card, and the `shortlist_size` (10) most-voted cards go on.
-   - The index is an IVF index: descriptors are grouped into `index_nlist` (4096) clusters, and only the `index_nprobe` (2) nearest clusters are searched.
-   - SIFT vectors are stored as 8-bit (lossless, since SIFT values are 0–255): 231 MB instead of ~860 MB.
-3. **Verification**, per shortlisted card: k=2 brute-force matching, Lowe's ratio test (`lowe_ratio` 0.75), and with at least 10 survivors, a RANSAC homography (`ransac_reproj_thresh` 5 px). The score is the inlier count.
-4. Only cards with at least `min_inliers` (8) inliers are returned, ranked by inliers. Score = min(1, inliers ÷ 50). **Confident** when any card verifies.
-
-#### Where the time goes
-
-| | Detect + describe | Global search | Verify 10 cards | Total |
+| Identifier | Ranked by | `score` | `confident` when | Threshold in `benchmark.yaml` |
 | --- | --- | --- | --- | --- |
-| SIFT | ~22 ms | ~20 ms | ~57 ms | ~90 ms |
+| `ocr` | Levenshtein edit distance of name (low = good) | 1 − distance ÷ longer name length | best distance ≤ 5 **and** not tied with another name | `ocr.max_edit_distance: 5` |
+| `phash` | Hamming distance of 64-bit hash (low = good) | 1 − bits ÷ 64 | best distance ≤ 14 bits | `phash.max_hamming_distance: 14` |
+| `sift` / `orb` | RANSAC inlier count (high = good) | min(1, inliers ÷ 50) | any card reached ≥ 8 inliers; cards below 8 aren't returned at all | `features.min_inliers: 8` |
+| `dinov3` / `radio` | Cosine similarity of embeddings (high = good) | cosine similarity | Top-1 ≥ 0.80 | `foundation.<model>.min_similarity: 0.80` |
+
+### 5.1 `ocr`: read the name (`src/identification/ocr.py`)
+
+1. Crops the name banner (`camera.yaml → ocr_regions.title_box`; locations use `location_title_box`).
+2. Upscales the crop 3× and adds a 15 px border.
+3. Runs RapidOCR (local ONNX) for detection, angle classification and recognition. The detector input is capped at 960 px.
+4. Normalizes the text to the catalog's `simple_name` format, for example `ARIEL 3 4 On Human Legs` → `ariel on human legs`.
+5. Ranks every name by edit distance. If only the start of a name was read, it is also compared against that many leading words, at a cost of +1 edit.
+
+**Files:** `models/*.onnx` and the database. No index.
+
+**Time:** ~107 of ~110 ms is RapidOCR.
+
+**Strengths:** independent of the card art and glare on it.
+
+**Weaknesses:**
+
+- Collapses below ~250 px card height, because the version subtitle becomes unreadable. A bare name then ties every version of that character.
+- A few full-art frames print the name outside the title box.
+- It can never tell reprints apart.
+
+### 5.2 `phash`: whole-card perceptual hash (`src/identification/phash.py`)
+
+1. Converts the crop to grayscale.
+2. Takes a DCT and keeps the signs of the 8×8 low-frequency coefficients against their median, giving 64 bits.
+3. Computes the Hamming distance to all 3,365 hashes in one NumPy operation.
+
+**Files:** `phash_table.npz`.
+
+**Time:** ~1 ms.
+
+**Strengths:** by far the fastest and smallest.
+
+**Weaknesses:**
+
+- **Sensitive to crop alignment.** A 180 px card cut 7 px too wide moved 12 bits and matched the wrong card, which was reported as confident.
+- It will also be sensitive to glare, sleeves and lighting.
+
+### 5.3 `sift` / `orb`: local keypoints + geometric verification (`src/identification/features.py`)
+
+1. Detects up to 500 keypoints on grayscale: SIFT has 128-float descriptors (L2 distance), ORB has 256-bit descriptors (Hamming distance).
+2. **Candidates** (`features.search`):
+   - `shortlist` (default): each query descriptor finds its nearest neighbour among all ~1.68 M reference descriptors in the FAISS IVF index (`nprobe` 2 of 4096 clusters). Each neighbour votes for its card, and the 10 most-voted cards go on.
+   - `exhaustive` (`sift_exhaustive` / `orb_exhaustive`): every card goes on. This needs only the `.pkl` and is the ground truth the shortlist approximates.
+3. **Verification** per candidate: k=2 brute-force matching, Lowe's ratio test (0.75), then a RANSAC homography (5 px) if at least 10 matches survive. Candidates are ranked by inliers, with ratio-test survivors breaking ties.
+
+**Files:** `<algo>.pkl` + `<algo>.faiss` + `<algo>.ids.npy` (exhaustive mode uses only the `.pkl`).
+
+| Time split | Detect + describe | Shortlist search | Verify 10 cards | Total |
+| --- | --- | --- | --- | --- |
+| SIFT | ~22 ms | ~20 ms | ~57 ms | ~80–105 ms |
 | ORB | ~5 ms | ~4 ms | ~23 ms | ~30 ms |
 
-**Why two stages:** matching each of the 3,365 cards in turn would take ~2.5 s per query with brute force, or ~26 s with a FLANN index built per card (as the original template did). The approximate shortlist costs no accuracy: it contained the true card for 50 of 50 test queries at every setting tried, and RANSAC sorts out the final order.
+**Shortlist vs exhaustive:** the shortlist is ~250× faster than exhaustive for ORB and ~150–250× for SIFT, with the same Top-1 accuracy (§6). It contained the true card for 50 of 50 test queries at every setting tried.
 
-**Strengths:** most robust of the three to small cards, partial occlusion and perspective, since RANSAC checks that the matches fit a single geometric transform. 0% confident-and-wrong in every test.
+**Strengths:**
 
-#### Weaknesses
+- RANSAC requires matches to fit one geometric transform, so this is the most principled defence against wrong-but-confident answers.
+- Robust to partial occlusion and perspective.
 
-- Slower than pHash; SIFT is about 3× slower than ORB.
-- Larger indices (~500 MB for SIFT).
-- Art-dependent: reprints with the same art verify equally well, so they tie.
+**Weaknesses:**
 
-### 4.4 `dinov3` and `radio`: foundation-model embeddings (`src/identification/foundation.py`, not written)
+- Large indices (SIFT ~500 MB).
+- SIFT is ~3× slower than ORB.
+- Reprints with the same art verify equally well.
 
-Planned: embed the crop with a pretrained vision transformer (DINOv3 ViT-S/16, 384-d, in `models/dinov3`; or NVIDIA RADIO in `models/radio`), L2-normalize it, and search `dinov3.faiss` / `radio.faiss` (inner product = cosine similarity). `02_build_indices.py` already supports these indices once `FoundationIdentifier.extract_embedding(crop)` exists.
+### 5.4 `dinov3` / `radio`: foundation-model embeddings (`src/identification/foundation.py`)
 
-Expect tens of milliseconds per card on a GPU and noticeably more on this CPU-only torch build. RADIO loads its own model code (`trust_remote_code`).
+1. Resizes the crop to 360×503, then to the model input: DINOv3 224×224 (square, as it was trained), RADIO 320×448 (multiples of its 16 px patch).
+2. Converts to RGB [0, 1] and applies the model's mean/std normalization (RADIO normalizes internally).
+3. Runs one forward pass. DINOv3 gives `pooler_output`, its final CLS token (384-d). RADIO gives its summary vector (2304-d, its teachers' CLS tokens concatenated).
+4. L2-normalizes the vector and searches the exact `IndexFlatIP`, where inner product equals cosine similarity. The search takes well under 1 ms; nearly all the time is the forward pass.
+
+**Device:** `runtime.device: auto` picks CUDA, then MPS, then CPU, with fp16 only on CUDA. **Here it is CPU**, so the timings below are the slow case; a CUDA torch build on the 3060 Ti would be several times faster.
+
+**Files:** `models/<model>/`, `<model>.faiss` + `.ids.npy` + `.meta.json`.
+
+**Strengths:**
+
+- DINOv3 is card-tuned (trained with blur, perspective and colour augmentation), fast enough on CPU (~44 ms), and has a tiny index.
+- Neither model depends on text size or keypoints.
+
+**Weaknesses:**
+
+- RADIO is ~8× slower than DINOv3 on CPU, and its index is 6× bigger.
+- Start-up is ~5–6 s (model load).
+- The 0.80 confidence threshold has **not been validated**. On clean references every Top-1 clears it, but there is no negative test yet (a non-card, or a card not in the catalog) showing that wrong answers fall below it.
 
 ---
 
-## 5. Full pipeline and live use (`03b_live_sandbox.py`)
+## 6. Comparison
 
-**Per frame:** detector (~8 ms) + display. The camera runs at 30 fps with MJPG. On Windows/DirectShow, MJPG must be requested *after* the resolution; otherwise the camera falls back to uncompressed YUY2 at ~2 fps.
+### 6.1 How the comparison is scored
 
-**Identification** runs in a separate background process limited to half the CPU cores. Passes start at most every `IDENTIFY_INTERVAL` (0.2 s), and labels are carried over to the nearest card between passes.
+For each of the 150 sample cards at each simulated height:
 
-| Identifier | One pass over 5 cards | Label refresh with 5 cards on the table |
+- **Top-1:** Top-1's `simple_name` equals the true card's name. Names are compared rather than ids because reprints share a name and often identical art.
+- **Top-5:** the true name is anywhere in the top 5.
+- **Exact printing:** Top-1 id equals the true id, which is stricter.
+- **Confident & wrong:** `confident` was true but Top-1 was wrong. **This is the worst live failure**, because the UI shows a green, wrong label.
+- **Latency:** wall-clock time of `identify()` on one crop after one warm-up call; median and p95.
+- **Start-up:** time to construct the identifier (load model and index).
+- **5-card table:** a synthetic 1080p green table with five 320 px cards, through `classical` and then the identifier; cards named correctly and total identification time.
+
+Exhaustive modes were run on a 12-card sample at 300 and 180 px only, because each query takes 8–40 s.
+
+### 6.2 Accuracy
+
+| Identifier | Top-1 @ 503 / 300 / 180 px | Top-5 @ 180 px | Exact printing @ 300 px | Confident & wrong @ 180 px |
+| --- | --- | --- | --- | --- |
+| `phash` | 100 / 100 / 100% | 100% | 96.7% | 0% |
+| `orb` | 100 / 100 / 100% | 100% | 97.3% | 0% |
+| `sift` | 100 / 100 / 100% | 100% | 98.7% | 0% |
+| `dinov3` | 100 / 100 / 100% | 100% | 98.0% | 0% |
+| `radio` | 100 / 100 / 100% | 100% | 96.7% | 0% |
+| `ocr` | 98.7 / 96.7 / 35.3% | 61.3% | 77.3% | 2.7% |
+| `orb_exhaustive` (n=12) | — / 100 / 100% | 100% | 91.7% | 0% |
+| `sift_exhaustive` (n=12) | — / 100 / 100% | 100% | 100% | 0% |
+
+**Reading this table:** on clean reference crops, every image-based identifier is perfect, so **this test does not separate them**. It only shows that each one works end to end and that OCR depends on card size. The OCR @ 180 px figure swings between runs (48.6% in an earlier run, 35.3% now); treat it as "unusable" rather than as a precise number. Separating the image methods needs real footage and the corruption sweeps (blur, tilt, glare, occlusion) in `benchmark.yaml`.
+
+### 6.3 Latency and cost
+
+| Identifier | Median (p95) per card | Start-up | 5-card table | Index on disk | Fits a 33 ms frame? |
+| --- | --- | --- | --- | --- | --- |
+| `phash` | 1 ms (2 ms) | 0.03 s | 5/5, 6 ms | 41 KB | Yes, even with 5 cards |
+| `orb` | 30 ms (70 ms) | 0.2 s | 5/5, 190 ms | 175 MB | 1 card at the median |
+| `dinov3` | 44 ms (50 ms) | 5.5 s | 5/5, 217 ms | 5 MB (+86 MB model) | No |
+| `sift` | 80–105 ms (170 ms) | 0.7 s | 5/5, 612 ms | 501 MB | No |
+| `ocr` | 110 ms (255 ms) | 0.6 s | 5/5, 701 ms | none (+16 MB models) | No |
+| `radio` | 365 ms (380 ms) | 6.0 s | 5/5, 1,855 ms | 31 MB (+393 MB model) | No |
+| `orb_exhaustive` | ~8 s (15 s) | 0.1 s | — | 101 MB | No: offline baseline only |
+| `sift_exhaustive` | ~14–20 s (20–39 s) | 0.5 s | — | 263 MB | No: offline baseline only |
+
+DINOv3 has the **tightest p95** of the useful options (50 ms, against a 44 ms median). Its cost doesn't depend on image content, unlike SIFT/ORB, whose verification time varies with how many keypoints match.
+
+### 6.4 Summary of trade-offs
+
+| | Best at | Main risk | Use it for |
+| --- | --- | --- | --- |
+| `phash` | Speed, size | Crop misalignment, glare: confident-wrong at the threshold edge | First pass on well-cropped cards |
+| `orb` | Speed with geometric verification | Fewer, weaker keypoints in blur or low light | Default live identifier on CPU |
+| `sift` | Strongest keypoint matching | 3× ORB's time, 500 MB index | When ORB fails to verify |
+| `dinov3` | Learned robustness to blur, perspective and colour (by training); steady latency | Unvalidated confidence threshold; slow start-up | Strong candidate once corruption tests run; much faster on GPU |
+| `radio` | General-purpose features | ~8× DINOv3's cost on CPU for no measured gain | Research comparison; needs GPU |
+| `ocr` | Independent of art | Card size ≥ ~250 px required; can't split reprints | Tie-breaker or cross-check on large cards |
+| `*_exhaustive` | Ground truth for the shortlist | Seconds per card | Validating shortlist settings offline |
+
+---
+
+## 7. Live use (`03b_live_sandbox.py`)
+
+```text
+python scripts/03b_live_sandbox.py --mode detector   --detector classical
+python scripts/03b_live_sandbox.py --mode identifier --identifier dinov3
+python scripts/03b_live_sandbox.py --mode full       --detector classical --identifier orb
+python scripts/03b_live_sandbox.py --mode full       --image tests/images
+```
+
+**Modes:**
+
+- `detector` outlines each card and shows a strip of its rectified crops.
+- `identifier` identifies whatever is inside the yellow on-screen guide. A second window shows the crop (with the OCR title box for `ocr`) and a panel with the latest pass time, the OCR text, and the top-k names, ids and scores. Top-1 is green when confident and orange otherwise.
+- `full` labels each detected card with its Top-1 name and score, and shows detector and last-pass timing.
+
+**How it runs:**
+
+- A `FrameGrabber` thread keeps only the newest camera frame, so lag doesn't build up.
+- The camera uses MJPG at 30 fps. On Windows/DirectShow, MJPG must be requested *after* the resolution, or the camera falls back to YUY2 at ~2 fps.
+- Identification runs in a separate process (`BackgroundIdentifier`); OCR is limited to half the cores. A new pass starts at most every 0.2 s, and only after the last one finishes.
+- In `full` mode, labels follow the nearest card within 150 px between passes.
+
+| Identifier | One pass over 5 cards | Label refresh with 5 cards |
 | --- | --- | --- |
-| `phash` | ~5 ms | every 0.2 s |
-| `orb` | ~150–280 ms | ~every 0.3 s |
-| `ocr` | ~500 ms | ~every 0.5 s |
-| `sift` | ~450–700 ms | ~every 0.7 s |
+| `phash` | ~6 ms | every 0.2 s (the interval cap) |
+| `orb` | ~190 ms | ~every 0.2–0.3 s |
+| `dinov3` | ~220 ms | ~every 0.25 s (plus ~5 s at start-up) |
+| `sift` | ~600 ms | ~every 0.6 s |
+| `ocr` | ~700 ms | ~every 0.7 s |
+| `radio` | ~1.9 s | ~every 2 s |
+| `*_exhaustive` | 40 s – 2 min | not usable live |
 
-**Card size matters most.** For reliable results, each card should be at least ~300 px tall in the 1080p frame, about a quarter of the frame height. Below ~220 px, OCR loses the version line, and pHash becomes sensitive to the detector's crop edges.
+**Card size matters most.** Keep each card at least ~300 px tall in a 1080p frame (about a quarter of the frame height). Below ~220 px, OCR loses the version line and pHash becomes sensitive to the detector's crop edges.
 
 ---
 
-## 6. Where things live
+## 8. Not done yet
 
-| What | Where |
-| --- | --- |
-| Paths (database, images, indices, models) | `configs/paths.yaml` |
-| Detector/identifier settings | `configs/benchmark.yaml` |
-| Camera profiles, rectified size, OCR crop boxes | `configs/camera.yaml` |
-| Output contracts | `src/detection/base.py`, `src/identification/base.py` |
-| Catalog access (in memory, read-only) | `src/utils/db.py` |
-| Tests | `tests/test_db.py`, `tests/test_ocr_crops.py` (`results/test_ocr_crops/name_crops.png` shows every set's name crop) |
+- `yolo_obb` detector and its weights.
+- `04_run_benchmark.py`, `src/evaluation/*`, `src/utils/{corruptions,timer,device}.py` and `05_generate_plots.py`. These are what will actually separate the image identifiers: real captures, corruption sweeps, per-stage latency logs and plots.
+- Validation of each confidence threshold against negatives (non-cards, unknown cards) and corrupted crops.
+- A CUDA torch build, to measure `dinov3` and `radio` on the 3060 Ti.
+- `03a_capture_video.py`, `test_homography.py` and `test_indices.py` still need reworking; `test_corruptions.py` is empty.
