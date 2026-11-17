@@ -33,6 +33,8 @@ identifiers:
     ransac_reproj_thresh: 5.0
     min_inliers: 8                 # RANSAC inliers for a card to count as matched
     shortlist_size: 10             # top-voted cards verified with RANSAC per query
+    index_nlist: 4096              # IVF clusters in the global descriptor index (set at build time)
+    index_nprobe: 2                # clusters searched per query descriptor (2 matched 8 for accuracy, 10x faster)
   foundation:
     batch_size: 1                  # 1 for real-time single-frame latency profiling
                                    # Embedding size comes from each model (the DINOv3 ViT-S/16 checkpoint is 384-d)

@@ -70,9 +70,10 @@ def build_phash_index(db: CardDatabase, cfg: ProjectConfig, output_path: Path) -
 
 
 def build_features_index(
-    db: CardDatabase, cfg: ProjectConfig, algorithm: str, output_path: Path
+    db: CardDatabase, cfg: ProjectConfig, algorithm: str, output_path: Path, faiss_path: Path
 ) -> None:
-    """Extracts SIFT or ORB keypoints and descriptors for all reference cards and saves to .pkl.
+    """Extracts SIFT or ORB keypoints and descriptors for all reference cards and saves to .pkl,
+    then builds the global descriptor index over all of them (.faiss + .ids.npy).
 
     Pickle layout:
         {"detector": "SIFT" | "ORB", "max_keypoints": int, "target_size": (w, h),
@@ -82,10 +83,12 @@ def build_features_index(
     SIFT descriptors are whole numbers 0-255, so storing them as uint8 is lossless and 4x
     smaller; convert back with desc.astype(np.float32) before L2 matching.
     """
-    # The identifier creates its query detector the same way, so both sides always agree
-    from src.identification.features import create_detector
+    # The identifier creates its query detector and reads the global index with the same
+    # helpers, so both sides always agree
+    from src.identification.features import build_global_index, create_detector, write_global_index
 
-    max_keypoints = int(cfg.benchmark["identifiers"]["features"]["max_keypoints"])
+    feat_cfg = cfg.benchmark["identifiers"]["features"]
+    max_keypoints = int(feat_cfg["max_keypoints"])
     detector = create_detector(algorithm, max_keypoints)
     detector_name = algorithm.upper()
 
@@ -111,6 +114,18 @@ def build_features_index(
         }, f, protocol=pickle.HIGHEST_PROTOCOL)
     size_mb = output_path.stat().st_size / 1e6
     print(f"Saved {detector_name} feature index: {output_path} ({len(feature_data)} cards, {size_mb:.0f} MB)")
+
+    # Global descriptor index for the shortlist. Rows follow the .pkl's card order; the ids
+    # file names each row's card, so the identifier can check the two files line up.
+    descriptors = [card["desc"] for card in feature_data.values()]
+    index = build_global_index(algorithm, descriptors, int(feat_cfg["index_nlist"]))
+    write_global_index(index, algorithm, faiss_path)
+    ids_path = faiss_path.with_suffix(".ids.npy")
+    row_ids = np.repeat(np.array(list(feature_data), dtype=np.int32), [len(d) for d in descriptors])
+    np.save(ids_path, row_ids)
+    size_mb = faiss_path.stat().st_size / 1e6
+    print(f"Saved {detector_name} global index: {faiss_path} and {ids_path} "
+          f"({len(row_ids):,} descriptors, {size_mb:.0f} MB)")
 
 
 def build_faiss_index(
@@ -175,7 +190,8 @@ def main() -> None:
         if name == "phash":
             build_phash_index(db, cfg, output_path)
         elif name in ("sift", "orb"):
-            build_features_index(db, cfg, name, output_path)
+            faiss_path = indices_dir / cfg.paths["indices"][f"{name}_faiss"]
+            build_features_index(db, cfg, name, output_path, faiss_path)
         else:
             missing = foundation_implemented()
             if missing:

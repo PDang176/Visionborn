@@ -8,8 +8,10 @@ database:
 # Precomputed lookup index filenames, inside database.indices_dir (scripts/02_build_indices.py)
 indices:
   phash: "phash_table.npz"
-  sift: "sift.pkl"
+  sift: "sift.pkl"                 # per-card keypoints & descriptors (RANSAC verification)
+  sift_faiss: "sift.faiss"         # global descriptor index (shortlist) + sift.ids.npy
   orb: "orb.pkl"
+  orb_faiss: "orb.faiss"           # + orb.ids.npy
   dinov3: "dinov3.faiss"
   radio: "radio.faiss"
 
