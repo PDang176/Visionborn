@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -13,19 +12,9 @@ import torch
 from src.identification.base import BaseIdentifier, IdentificationResult
 from src.utils.config import get_config
 from src.utils.db import CardDatabase
+from src.utils.device import autocast, get_device, supports_fp16
 
 MODELS = ("dinov3", "radio")
-
-
-def resolve_device(requested: str) -> torch.device:
-    """benchmark.yaml's runtime.device: "auto" picks CUDA, then Apple MPS, then CPU."""
-    if requested != "auto":
-        return torch.device(requested)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
 
 
 def build_embedding_index(embeddings: np.ndarray) -> faiss.Index:
@@ -55,6 +44,11 @@ class FoundationIdentifier(BaseIdentifier):
            radio:  RADIOv2.5-B's summary token (its teachers' CLS tokens, concatenated).
       3. L2-normalizes it and searches the exact FAISS inner-product index of every reference
          card (prebuilt by 02_build_indices.py), so scores are cosine similarities.
+
+    Device (benchmark.yaml's runtime.device, or the `device` argument):
+      auto:  CUDA (FP16), then the Apple Silicon GPU (MPS, FP32), then the CPU (FP32).
+      cpu:   forces the CPU even when a GPU exists, the baseline the GPU speeds up. The same
+             index works on every device: embeddings differ only by FP16/FP32 rounding.
     """
 
     def __init__(
@@ -65,8 +59,10 @@ class FoundationIdentifier(BaseIdentifier):
         model_name: str = "dinov3",
         camera_cfg: Optional[Dict[str, Any]] = None,
         load_index: bool = True,
+        device: Optional[str] = None,
     ) -> None:
-        """load_index=False only loads the model, for 02_build_indices.py to embed the catalog."""
+        """load_index=False only loads the model, for 02_build_indices.py to embed the catalog.
+        device overrides benchmark.yaml's runtime.device ("auto", "cpu", "cuda", "cuda:N", "mps")."""
         cfg = get_config()
         paths_cfg = paths_cfg or cfg.paths
         benchmark_cfg = benchmark_cfg or cfg.benchmark
@@ -91,9 +87,12 @@ class FoundationIdentifier(BaseIdentifier):
         self.target_size = (int(rect["target_width"]), int(rect["target_height"]))
 
         runtime = benchmark_cfg["runtime"]
-        self.device = resolve_device(str(runtime["device"]))
-        # Half precision only where it is fast and well supported
-        self.use_fp16 = bool(runtime["use_fp16"]) and self.device.type == "cuda"
+        # "auto" picks CUDA (Windows), then the Apple Silicon GPU (MPS, Mac), then the CPU. On
+        # MPS, ops without a GPU kernel fall back to the CPU. An explicit "cuda"/"mps" that the
+        # machine lacks raises instead of silently running on the CPU.
+        self.device = get_device(device or str(runtime["device"]))
+        # Half precision only where it is fast and well supported (CUDA); MPS/CPU run FP32
+        self.use_fp16 = bool(runtime["use_fp16"]) and supports_fp16(self.device)
 
         self.model_dir = cfg.resolve_path(paths_cfg["models"][f"{self.model_name}_dir"])
         self.model = self._load_model()
@@ -186,9 +185,7 @@ class FoundationIdentifier(BaseIdentifier):
     def extract_embeddings(self, crops: Sequence[np.ndarray]) -> np.ndarray:
         """L2-normalized embeddings, one float32 row per crop, in one forward pass."""
         batch = torch.from_numpy(np.stack([self._preprocess(c) for c in crops])).to(self.device)
-        autocast = (torch.autocast(device_type="cuda", dtype=torch.float16)
-                    if self.use_fp16 else contextlib.nullcontext())
-        with autocast:
+        with autocast(self.device, self.use_fp16):
             if self.model_name == "dinov3":
                 # pooler_output is the final-layer CLS token after the layer norm
                 vecs = self.model(pixel_values=batch).pooler_output

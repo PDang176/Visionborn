@@ -2,8 +2,9 @@
 # Python 3.14 wheels for Windows (x64) and macOS (Apple Silicon).
 
 # --- Core Deep Learning & Vision Transformers ---
-# Note: On Windows CUDA, install torch/torchvision first with --index-url https://download.pytorch.org/whl/cu126
-# (cu124 and older have no Python 3.14 builds; cu130 also works with recent NVIDIA drivers).
+# Note: On Windows CUDA, install torch/torchvision first with --index-url https://download.pytorch.org/whl/cu132
+# (torch 2.15 is only published for cu132; cu126/cu130 stop at torch 2.14, cu124 and older have no
+# Python 3.14 builds). Check with: python -c "import torch; print(torch.cuda.is_available())"
 # On macOS (Apple Silicon M4), standard PyPI wheels include MPS acceleration automatically.
 torch>=2.9.0
 torchvision>=0.24.0

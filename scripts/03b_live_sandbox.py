@@ -40,7 +40,8 @@ from src.utils.config import ProjectConfig, load_project_config
 from src.utils.db import CardDatabase
 
 DETECTORS = ["classical", "yolo_obb"]
-IDENTIFIERS = ["ocr", "phash", "sift", "orb", "sift_exhaustive", "orb_exhaustive", "dinov3", "radio"]
+IDENTIFIERS = ["ocr", "phash", "sift", "orb", "sift_exhaustive", "orb_exhaustive",
+               "dinov3", "radio", "dinov3_cpu", "radio_cpu"]
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
 
 DETECT_WIDTH = 960  # classical detector searches a copy this wide; cards are still cut at full res
@@ -102,9 +103,13 @@ def build_identifier(
         algorithm, _, exhaustive = name.partition("_")
         return FeatureIdentifier(db, cfg.paths, cfg.benchmark, algorithm=algorithm,
                                  search="exhaustive" if exhaustive else "shortlist")
-    if name in ("dinov3", "radio"):
+    if name in ("dinov3", "radio", "dinov3_cpu", "radio_cpu"):
+        # <model> runs on benchmark.yaml's device (auto: CUDA / Apple GPU / CPU);
+        # <model>_cpu forces the CPU, to compare against the GPU side by side
         from src.identification.foundation import FoundationIdentifier
-        return FoundationIdentifier(db, cfg.paths, cfg.benchmark, model_name=name)
+        model, _, cpu = name.partition("_")
+        return FoundationIdentifier(db, cfg.paths, cfg.benchmark, model_name=model,
+                                    device="cpu" if cpu else None)
     raise ValueError(f"Unknown identifier: {name}")
 
 

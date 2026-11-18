@@ -141,8 +141,11 @@ def build_faiss_index(
     # The identifier embeds queries and builds the index with the same code, so both sides agree
     from src.identification.foundation import FoundationIdentifier, build_embedding_index, meta_path
 
+    from src.utils.device import clear_memory
+
     identifier = FoundationIdentifier(db, cfg.paths, cfg.benchmark, model_name=model_name,
                                       camera_cfg=cfg.camera, load_index=False)
+    print(f"Embedding with {model_name.upper()} on {identifier.device}")
     embeddings, ids, batch = [], [], []
 
     def flush() -> None:
@@ -156,6 +159,11 @@ def build_faiss_index(
             flush()
     if batch:
         flush()
+
+    # Free the model before the next one loads (DINOv3 and RADIO build back to back with --index all)
+    device = identifier.device
+    identifier.model = None
+    clear_memory(device)
 
     if not embeddings:
         raise RuntimeError(f"No embeddings extracted for {model_name}. Check reference images.")
