@@ -52,7 +52,7 @@ At 30 fps, each frame has a **33 ms budget**. The detector, pHash and, on the GP
 | `01_ingest_catalog.py` | Reads the card catalog JSON, downloads every card image and writes the SQLite catalog | `data/lorcana_cards.db`, `data/images/<set>/*.jpg` |
 | `02_build_indices.py` | Turns every reference image into the lookup index each identifier searches (`--index phash/sift/orb/dinov3/radio/all`). Prints which device each model embeds on and frees GPU memory between DINOv3 and RADIO | everything in `data/indices/` (§3) |
 | `03a_capture_video.py` | Records evaluation footage. **Commented out** until it is reworked for the new pipeline | — |
-| `03b_live_sandbox.py` | Live (webcam) or still-image debugger: `--mode detector / identifier / full` | nothing (on-screen only) |
+| `03b_live_sandbox.py` | Live (webcam) or still-image debugger: `--mode detector / identifier / full`. `--identifier all` runs every live-usable identifier side by side (§8.1) | nothing (on-screen only) |
 | `04_run_benchmark.py` | Planned benchmark harness. **Empty** | planned: `results/raw_logs/`, `results/summary_tables/` |
 | `05_generate_plots.py` | Planned accuracy, latency and sweep charts. **Empty** | planned: `results/figures/` |
 
@@ -514,6 +514,8 @@ python scripts/03b_live_sandbox.py --mode detector   --detector classical
 python scripts/03b_live_sandbox.py --mode identifier --identifier dinov3
 python scripts/03b_live_sandbox.py --mode identifier --identifier dinov3_cpu   # same, forced onto the CPU
 python scripts/03b_live_sandbox.py --mode full       --detector classical --identifier orb
+python scripts/03b_live_sandbox.py --mode identifier --identifier all          # every identifier side by side (§8.1)
+python scripts/03b_live_sandbox.py --mode full       --identifier all
 python scripts/03b_live_sandbox.py --mode full       --image tests/images
 ```
 
@@ -542,6 +544,26 @@ python scripts/03b_live_sandbox.py --mode full       --image tests/images
 | `*_exhaustive` | 40 s – 2 min | not usable live |
 
 **Card size matters most.** Keep each card at least ~300 px tall in a 1080p frame (about a quarter of the frame height). Below ~220 px, OCR loses the version line and pHash becomes sensitive to the detector's crop edges.
+
+### 8.1 Comparing identifiers live (`--identifier all`)
+
+`--identifier all` loads every identifier except the `*_exhaustive` baselines, whose passes take 40 s to 2 min: `ocr`, `phash`, `sift`, `orb`, `dinov3`, `radio`, `dinov3_cpu` and `radio_cpu`. It runs them all on the same crops, so you can see what each one reads and how long it takes on real camera footage.
+
+**What it shows:**
+
+- `identifier` mode: next to the crop, a table with one row per identifier: its latest pass time (ms) and its Top-1 name and score, green when confident and orange with "?" when not. Below the table are an **agreement** line (the most common Top-1 and how many identifiers voted for it, green when it is a majority) and the raw OCR text. The crop shows the OCR title box, because `ocr` is in the set.
+- `full` mode: the camera view numbers each detected card. A second window has one row per identifier, a `ms/pass` column (one pass over every card), one column per card number, and an agreement row per card.
+- With `--image`, each identifier runs in turn on every image, and its result and time are also printed to the console.
+
+**How it runs:**
+
+- All identifiers share the one background process and **take turns**: each pass runs one identifier over the newest crop(s). No two identifiers run at once, so each one's time is measured without the others competing for the CPU or GPU, and the numbers are comparable to §7.3. The time is measured inside the worker around the `identify()` calls only, so it leaves out the cost of moving crops between processes.
+- The pass-start cap is divided by the number of identifiers (0.2 s ÷ 8 = 25 ms), so in practice the next pass starts as soon as the previous one finishes. Each identifier's labels refresh **once per full rotation**: about the sum of all eight pass times. That is ~0.7 s with one card and ~3.7 s with five, because `radio_cpu` alone takes ~1.9 s for five cards.
+- Each identifier's **first** reading includes its warm-up: in one run, `dinov3` read 252 ms the first time and 19 ms after that, and `ocr` read 394 ms, then 74 ms. Wait one rotation before you read the times.
+- If an identifier fails to load (for example, its index is missing) or fails during a pass, it is dropped from the rotation and its row reads "unavailable (see console)". The others keep running. With a single `--identifier`, a failure still exits, as before.
+- Start-up loads all eight models and indices (several seconds; ~0.7 GB of index files plus ~0.5 GB of models, and the `_cpu` variants reuse the same files). Rows read "waiting for first pass" until each identifier has run once.
+
+Use it to spot which identifiers disagree on real footage, and to see the GPU and CPU timings side by side. It is not a benchmark: there is no ground truth, and the times are single passes rather than medians. Scored comparisons belong in `04_run_benchmark.py` (§9).
 
 ---
 

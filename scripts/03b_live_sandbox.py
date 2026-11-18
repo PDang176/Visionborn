@@ -5,6 +5,10 @@
     python scripts/03b_live_sandbox.py --mode identifier --identifier ocr
     python scripts/03b_live_sandbox.py --mode full --detector classical --identifier ocr
 
+    # Every live-usable identifier side by side: what each one reads and how long it takes
+    python scripts/03b_live_sandbox.py --mode identifier --identifier all
+    python scripts/03b_live_sandbox.py --mode full --identifier all
+
     # Run on photos instead of a camera (a file or a folder of them)
     python scripts/03b_live_sandbox.py --mode full --image tests/images
 
@@ -12,6 +16,10 @@ Modes:
     detector   outlines every detected card and shows the rectified crops
     identifier  identifies the card held inside the on-screen guide (or a whole card image)
     full        detects every card, then identifies each rectified crop
+
+With --identifier all, the identifiers take turns on the newest crop(s) in one background
+process, so each one's latency is measured without the others competing for the CPU / GPU.
+The *_exhaustive identifiers are left out: one pass takes 40 s to 2 min.
 
 Keys: q / Esc quits. With --image, any other key moves to the next image.
 """
@@ -26,7 +34,8 @@ import threading
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from collections import Counter
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -42,6 +51,8 @@ from src.utils.db import CardDatabase
 DETECTORS = ["classical", "yolo_obb"]
 IDENTIFIERS = ["ocr", "phash", "sift", "orb", "sift_exhaustive", "orb_exhaustive",
                "dinov3", "radio", "dinov3_cpu", "radio_cpu"]
+# --identifier all: every identifier fast enough to run live (exhaustive passes take minutes)
+ALL_IDENTIFIERS = [n for n in IDENTIFIERS if not n.endswith("_exhaustive")]
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
 
 DETECT_WIDTH = 960  # classical detector searches a copy this wide; cards are still cut at full res
@@ -54,6 +65,11 @@ IDENTIFY_INTERVAL = 0.2
 IDENTIFY_THREADS = max(1, (os.cpu_count() or 2) // 2)
 MATCH_RADIUS = 150  # px a card may move between passes and keep its label (full resolution)
 GREEN, YELLOW, ORANGE, WHITE = (80, 220, 80), (0, 255, 255), (0, 160, 255), (255, 255, 255)
+GRAY = (150, 150, 150)
+# --identifier all table: x of the name and ms columns, then the label column(s)
+TABLE_COLS = (10, 150, 230)
+CARD_COL_W = 250  # full mode: width of each card's label column
+ROW_H = 24
 
 
 def open_camera(
@@ -119,6 +135,33 @@ def build_or_exit(kind: str, name: str, builder, *args):
         return builder(name, *args)
     except ImportError as exc:
         sys.exit(f"The '{name}' {kind} isn't implemented yet ({exc}).")
+
+
+def selected_identifiers(name: str) -> List[str]:
+    return list(ALL_IDENTIFIERS) if name == "all" else [name]
+
+
+def build_identifiers(
+    names: List[str], db: CardDatabase, cfg: ProjectConfig, threads: int = -1
+) -> Tuple[Dict[str, BaseIdentifier], Dict[str, str]]:
+    """Build each identifier; returns (built, {name: why it couldn't be built}).
+
+    A single identifier only tolerates ImportError (not written yet), as before. With several,
+    any failure (e.g. a missing index) just drops that one, so the rest can still be compared.
+    """
+    built, errors = {}, {}
+    for name in names:
+        try:
+            built[name] = build_identifier(name, db, cfg, threads)
+            if len(names) > 1:
+                print(f"  loaded {name}")
+        except ImportError as exc:
+            errors[name] = f"The '{name}' identifier isn't implemented yet ({exc})."
+        except Exception as exc:
+            if len(names) == 1:
+                raise
+            errors[name] = f"The '{name}' identifier failed to load ({type(exc).__name__}: {exc})."
+    return built, errors
 
 
 def draw_title_box_preview(crop: np.ndarray, title_box: list[float]) -> np.ndarray:
@@ -188,12 +231,18 @@ def draw_detections(img: np.ndarray, cards: List[DetectedCard], scale: float,
         put_lines(img, [(text, YELLOW)], x=int(x), y=max(16, int(y) - 6), scale=0.5)
 
 
-def describe(result: IdentificationResult, db: CardDatabase) -> Tuple[str, Tuple[int, int, int]]:
-    """One-line label for a result: Top-1 name and score, flagged when not confident."""
+def describe(result: IdentificationResult, db: CardDatabase,
+             max_name: Optional[int] = None) -> Tuple[str, Tuple[int, int, int]]:
+    """One-line label for a result: Top-1 name and score, flagged when not confident.
+
+    max_name shortens the name (not the score) to fit a table cell.
+    """
     if result.top1_id is None:
         return "no match", ORANGE
     record = db.get_by_id(result.top1_id)
     name = record.simple_name if record else f"id {result.top1_id}"
+    if max_name:
+        name = short(name, max_name)
     confident = result.metadata.get("confident", True)
     return f"{name} ({result.top1_score:.2f}){'' if confident else ' ?'}", GREEN if confident else ORANGE
 
@@ -217,57 +266,95 @@ def result_lines(result: IdentificationResult, db: CardDatabase, ms: float):
     return lines
 
 
+def short(text: str, n: int = 24) -> str:
+    return text if len(text) <= n else text[:n - 1] + "~"
+
+
+def draw_table(img: np.ndarray, rows: List[List[Tuple[str, Tuple[int, int, int]]]],
+               cols: List[int], y: int = 24, scale: float = 0.5) -> int:
+    """Draw rows of (text, color) cells at the given column x positions; returns the next y."""
+    for row in rows:
+        for x, (text, color) in zip(cols, row):
+            put_lines(img, [(text, color)], x=x, y=y, scale=scale)
+        y += ROW_H
+    return y
+
+
 # ── Background identification ────────────────────────────────────────────
 # Identification runs in its own process: on the video loop (or a thread, which would hold
 # Python's GIL) every pass would freeze the picture for ~100-400 ms per card.
 _worker: dict = {}
 
 
-def _init_worker(identifier_name: str) -> None:
+def _init_worker(names: List[str]) -> None:
     cfg = load_project_config()
     db = CardDatabase(cfg.path("database", "sqlite_path"), cfg.root_dir)
-    try:
-        _worker["identifier"] = build_identifier(identifier_name, db, cfg, threads=IDENTIFY_THREADS)
-    except ImportError as exc:
-        _worker["error"] = f"The '{identifier_name}' identifier isn't implemented yet ({exc})."
+    _worker["identifiers"], _worker["errors"] = build_identifiers(names, db, cfg,
+                                                                  threads=IDENTIFY_THREADS)
 
 
-def _identify_batch(crops: List[np.ndarray], top_k: int) -> List[IdentificationResult]:
-    if "error" in _worker:
-        raise RuntimeError(_worker["error"])
-    return [_worker["identifier"].identify(crop, top_k=top_k) for crop in crops]
+def _identify_batch(name: str, crops: List[np.ndarray],
+                    top_k: int) -> Tuple[List[IdentificationResult], float]:
+    """Identify every crop with one identifier; returns (results, ms spent identifying)."""
+    if name in _worker["errors"]:
+        raise RuntimeError(_worker["errors"][name])
+    identifier = _worker["identifiers"][name]
+    start = time.perf_counter()
+    results = [identifier.identify(crop, top_k=top_k) for crop in crops]
+    return results, (time.perf_counter() - start) * 1000
 
 
 class BackgroundIdentifier:
-    """Identifies crops in a worker process; the video loop polls for finished passes."""
+    """Identifies crops in a worker process; the video loop polls for finished passes.
 
-    def __init__(self, identifier_name: str, top_k: int) -> None:
+    With several identifiers they take turns, one pass each, so every pass has the worker to
+    itself and its latency (timed inside the worker) is comparable across identifiers.
+    """
+
+    def __init__(self, names: List[str], top_k: int) -> None:
         self.top_k = top_k
+        self.names = list(names)  # identifiers still in the rotation
+        self.single = len(names) == 1
+        self.errors: Dict[str, str] = {}  # identifiers dropped from the rotation, and why
+        self.turn = 0
+        # Keep each identifier's refresh near IDENTIFY_INTERVAL when they share the worker
+        self.interval = IDENTIFY_INTERVAL / len(names)
         # The worker loads its models while the video starts
         self.pool = ProcessPoolExecutor(max_workers=1, initializer=_init_worker,
-                                        initargs=(identifier_name,))
-        self.pending: Optional[Tuple[Future, Any, float]] = None
+                                        initargs=(self.names,))
+        self.pending: Optional[Tuple[str, Future, Any]] = None
         self.last_submit = 0.0
 
-    def poll(self) -> Optional[Tuple[List[IdentificationResult], Any, float]]:
-        """(results, payload, ms) of a pass that just finished, else None. Never blocks."""
-        if not self.pending or not self.pending[0].done():
+    def poll(self) -> Optional[Tuple[str, List[IdentificationResult], Any, float]]:
+        """(name, results, payload, ms) of a pass that just finished, else None. Never blocks."""
+        if not self.pending or not self.pending[1].done():
             return None
-        future, payload, start = self.pending
+        name, future, payload = self.pending
         self.pending = None
         try:
-            results = future.result()
-        except RuntimeError as exc:
-            sys.exit(str(exc))
-        return results, payload, (time.perf_counter() - start) * 1000
+            results, ms = future.result()
+        except Exception as exc:
+            if self.single:
+                if isinstance(exc, RuntimeError):
+                    sys.exit(str(exc))
+                raise
+            # One identifier failing shouldn't end the comparison: drop it and carry on
+            self.errors[name] = str(exc) or type(exc).__name__
+            self.names.remove(name)
+            print(f"Dropped {name}: {self.errors[name]}")
+            if not self.names:
+                sys.exit("None of the identifiers could run.")
+            return None
+        return name, results, payload, ms
 
     def submit(self, crops: List[np.ndarray], payload: Any) -> None:
-        """Start a pass unless one is running or the last started under IDENTIFY_INTERVAL ago."""
-        if self.pending or time.time() - self.last_submit < IDENTIFY_INTERVAL:
+        """Start the next identifier's pass unless one is running or the last began too recently."""
+        if self.pending or time.time() - self.last_submit < self.interval:
             return
         self.last_submit = time.time()
-        self.pending = (self.pool.submit(_identify_batch, crops, self.top_k), payload,
-                        time.perf_counter())
+        name = self.names[self.turn % len(self.names)]
+        self.turn += 1
+        self.pending = (name, self.pool.submit(_identify_batch, name, crops, self.top_k), payload)
 
     def close(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -281,23 +368,37 @@ class Debugger:
         rect = cfg.camera["rectification"]
         self.target_size = (int(rect["target_width"]), int(rect["target_height"]))
         self.aspect = float(rect["card_aspect_ratio"])
+        self.names = selected_identifiers(args.identifier)
+        self.compare = len(self.names) > 1  # --identifier all
 
-        self.detector = self.identifier = self.background = self.db = None
+        self.detector = self.background = self.db = None
+        self.identifiers: Dict[str, BaseIdentifier] = {}
+        self.load_errors: Dict[str, str] = {}
         if args.mode in ("detector", "full"):
             self.detector = build_or_exit("detector", args.detector, build_detector, cfg)
         if args.mode in ("identifier", "full"):
             self.db = CardDatabase(cfg.path("database", "sqlite_path"), cfg.root_dir)
+            if self.compare:
+                print(f"Comparing {', '.join(self.names)} (models load before the first pass)")
             if live:
-                self.background = BackgroundIdentifier(args.identifier, args.top_k)
+                self.background = BackgroundIdentifier(self.names, args.top_k)
             else:
                 # Stills wait for each result, so identify in this process
-                self.identifier = build_or_exit("identifier", args.identifier, build_identifier,
-                                                self.db, cfg)
+                self.identifiers, self.load_errors = build_identifiers(self.names, self.db, cfg)
+                if self.load_errors and not self.compare:
+                    sys.exit(next(iter(self.load_errors.values())))
+                for message in self.load_errors.values():
+                    print(message)
+                if not self.identifiers:
+                    sys.exit("None of the identifiers could be loaded.")
 
-        # Live: the latest finished pass, reused until the next one finishes
-        self.labels: List[Tuple[float, float, str]] = []  # full mode: (x, y, label) per card
-        self.last_read: Optional[Tuple[IdentificationResult, float]] = None  # (result, ms)
-        self.id_ms: Optional[float] = None
+        # Each identifier's latest finished pass, reused until its next one finishes:
+        # name -> (results, payload, ms). In full mode the payload is the cards' centers.
+        self.reads: Dict[str, Tuple[List[IdentificationResult], Any, float]] = {}
+
+    @property
+    def errors(self) -> Dict[str, str]:
+        return self.background.errors if self.background else self.load_errors
 
     def close(self) -> None:
         if self.background:
@@ -307,10 +408,31 @@ class Debugger:
         """Run the selected mode on one frame; returns the image(s) to show."""
         return getattr(self, f"_{self.args.mode}")(frame, still)
 
-    def _identify_now(self, crops: List[np.ndarray]) -> Tuple[List[IdentificationResult], float]:
-        start = time.perf_counter()
-        results = [self.identifier.identify(c, top_k=self.args.top_k) for c in crops]
-        return results, (time.perf_counter() - start) * 1000
+    def _refresh(self, crops: List[np.ndarray], payload: Any) -> None:
+        """Update self.reads: live, collect / start background passes; on stills, identify now."""
+        if self.background:
+            finished = self.background.poll()
+            if finished:
+                name, results, done_payload, ms = finished
+                self.reads[name] = (results, done_payload, ms)
+            if crops:
+                self.background.submit(crops, payload)
+            return
+        for name, identifier in self.identifiers.items():
+            start = time.perf_counter()
+            results = [identifier.identify(c, top_k=self.args.top_k) for c in crops]
+            ms = (time.perf_counter() - start) * 1000
+            self.reads[name] = (results, payload, ms)
+            tag = f"{name:<12} " if self.compare else ""
+            if self.args.mode == "full":
+                if self.compare:
+                    print(f"  {tag}{ms:.0f} ms")
+                for i, r in enumerate(results, 1):
+                    print(f"  {'  ' if self.compare else ''}#{i}: {describe(r, self.db)[0]}"
+                          f"{raw_suffix(r)}")
+            else:
+                print(f"  {tag}{describe(results[0], self.db)[0]}{raw_suffix(results[0])}"
+                      f"  ({ms:.0f} ms)")
 
     def _detector(self, frame: np.ndarray, still: bool) -> List[np.ndarray]:
         start = time.perf_counter()
@@ -341,32 +463,55 @@ class Debugger:
                           (int((x0 + gw) * scale), int((y0 + gh) * scale)), YELLOW, 2)
             put_lines(view, [("Fill the yellow guide with the card", YELLOW)])
 
-        if self.background:
-            finished = self.background.poll()
-            if finished:
-                (result,), _, ms = finished
-                self.last_read = (result, ms)
-            self.background.submit([crop], None)
-        else:
-            (result,), ms = self._identify_now([crop])
-            self.last_read = (result, ms)
-            print(f"  {describe(result, self.db)[0]}{raw_suffix(result)}  ({ms:.0f} ms)")
+        self._refresh([crop], None)
 
-        if self.last_read is None:
-            # Live, before the first pass finishes (the worker is still loading its models)
-            lines = [("Reading...", YELLOW)]
-        else:
-            result, ms = self.last_read
-            lines = result_lines(result, self.db, ms)
-        # Always show the live crop, so the panel moves with the camera; the text is the
-        # latest finished identification pass
+        # Always show the live crop, so the panel moves with the camera; the text is each
+        # identifier's latest finished pass
         card_view = crop
-        if self.args.identifier == "ocr":
+        if "ocr" in self.names:
             card_view = draw_title_box_preview(card_view, self.cfg.camera["ocr_regions"]["title_box"])
-        panel = np.zeros((card_view.shape[0], 520, 3), np.uint8)
-        put_lines(panel, lines, scale=0.5)
+        if self.compare:
+            panel = self._compare_panel(card_view.shape[0])
+        else:
+            read = self.reads.get(self.names[0])
+            # Before the first pass finishes, the worker is still loading its models
+            lines = [("Reading...", YELLOW)] if read is None else \
+                result_lines(read[0][0], self.db, read[2])
+            panel = np.zeros((card_view.shape[0], 520, 3), np.uint8)
+            put_lines(panel, lines, scale=0.5)
+        if panel.shape[0] > card_view.shape[0]:
+            card_view = cv2.copyMakeBorder(card_view, 0, panel.shape[0] - card_view.shape[0],
+                                           0, 0, cv2.BORDER_CONSTANT)
         side = np.hstack([card_view, panel])
         return [side] if view is None else [view, side]
+
+    def _compare_panel(self, height: int) -> np.ndarray:
+        """--identifier all, one card: each identifier's Top-1 and latency, plus the consensus."""
+        rows = [[("identifier", GRAY), ("ms", GRAY), ("top-1 (score)", GRAY)]]
+        ocr_text = None
+        for name in self.names:
+            read = self.reads.get(name)
+            if name in self.errors:
+                rows.append([(name, GRAY), ("--", GRAY), ("unavailable (see console)", ORANGE)])
+            elif read is None:
+                rows.append([(name, WHITE), ("...", GRAY), ("waiting for first pass", GRAY)])
+            else:
+                (result,), _, ms = read
+                rows.append([(name, WHITE), (f"{ms:.0f}", WHITE), describe(result, self.db, 26)])
+                if "raw_text" in result.metadata:
+                    ocr_text = result.metadata["raw_text"] or "<no text>"
+        results = [read[0][0] for read in self.reads.values()]
+
+        panel = np.zeros((max(height, ROW_H * (len(rows) + 5)), 620, 3), np.uint8)
+        y = draw_table(panel, rows, list(TABLE_COLS))
+        y += ROW_H // 2
+        put_lines(panel, [("agreement:", GRAY)], y=y, scale=0.5)
+        put_lines(panel, [agreement(results, self.db)], x=TABLE_COLS[2], y=y, scale=0.5)
+        if ocr_text is not None:
+            put_lines(panel, [(f"OCR read: {short(ocr_text, 44)}", WHITE)], y=y + ROW_H, scale=0.5)
+        put_lines(panel, [("ms = one identify() in the worker; identifiers take turns", GRAY)],
+                  y=panel.shape[0] - 10, scale=0.45)
+        return panel
 
     def _full(self, frame: np.ndarray, still: bool) -> List[np.ndarray]:
         start = time.perf_counter()
@@ -374,34 +519,78 @@ class Debugger:
         det_ms = (time.perf_counter() - start) * 1000
         centers = [tuple(card.quad_points.mean(axis=0)) for card in cards]
 
-        if self.background:
-            finished = self.background.poll()
-            if finished:
-                results, read_centers, self.id_ms = finished
-                self.labels = [(cx, cy, describe(r, self.db)[0])
-                               for (cx, cy), r in zip(read_centers, results)]
-            if cards:
-                self.background.submit([c.rectified_crop for c in cards], centers)
-        else:
-            results, self.id_ms = self._identify_now([c.rectified_crop for c in cards])
-            self.labels = [(cx, cy, describe(r, self.db)[0]) for (cx, cy), r in zip(centers, results)]
-            for i, r in enumerate(results, 1):
-                print(f"  #{i}: {describe(r, self.db)[0]}{raw_suffix(r)}")
+        self._refresh([c.rectified_crop for c in cards], centers)
 
-        labels = [self._label_near(cx, cy) for cx, cy in centers]
         view, scale = fit_width(frame, DISPLAY_WIDTH)
-        draw_detections(view, cards, scale, labels)
         timing = f"{self.args.detector}: {det_ms:.0f} ms"
-        if self.id_ms is not None:
-            timing += f" | last {self.args.identifier} pass: {self.id_ms:.0f} ms"
+        if self.compare:
+            # Card numbers here match the table's columns
+            draw_detections(view, cards, scale)
+            put_lines(view, [(timing + " | identifiers: see table window", WHITE)])
+            return [view, self._full_table(centers)]
+
+        name = self.names[0]
+        labels = []
+        for cx, cy in centers:
+            result = self._near(name, cx, cy)
+            labels.append(describe(result, self.db)[0] if result else "...")
+        draw_detections(view, cards, scale, labels)
+        if name in self.reads:
+            timing += f" | last {name} pass: {self.reads[name][2]:.0f} ms"
         put_lines(view, [(timing, WHITE)])
         return [view]
 
-    def _label_near(self, x: float, y: float) -> str:
-        # Cards move between identification passes, so reuse the label read nearest this card
-        nearby = [(math.hypot(x - lx, y - ly), label) for lx, ly, label in self.labels]
+    def _full_table(self, centers: List[Tuple[float, float]]) -> np.ndarray:
+        """--identifier all, every card: one row per identifier, one column per card."""
+        cols = list(TABLE_COLS[:2]) + [TABLE_COLS[2] + i * CARD_COL_W
+                                       for i in range(max(1, len(centers)))]
+        header = [("identifier", GRAY), ("ms/pass", GRAY)]
+        header += [(f"#{i}", YELLOW) for i in range(1, len(centers) + 1)] or [("no cards", GRAY)]
+        rows = [header]
+        per_card: List[List[IdentificationResult]] = [[] for _ in centers]
+        for name in self.names:
+            if name in self.errors:
+                rows.append([(name, GRAY), ("--", GRAY), ("unavailable (see console)", ORANGE)])
+                continue
+            read = self.reads.get(name)
+            row = [(name, WHITE), (f"{read[2]:.0f}" if read else "...", WHITE if read else GRAY)]
+            for i, (cx, cy) in enumerate(centers):
+                result = self._near(name, cx, cy)
+                if result is None:
+                    row.append(("...", GRAY))
+                else:
+                    per_card[i].append(result)
+                    row.append(describe(result, self.db, 17))
+            rows.append(row)
+        rows.append([("agreement", GRAY), ("", GRAY)] + [agreement(r, self.db) for r in per_card])
+
+        table = np.zeros((ROW_H * (len(rows) + 2), cols[-1] + CARD_COL_W, 3), np.uint8)
+        draw_table(table, rows, cols)
+        put_lines(table, [("ms/pass = one identifier over every card, timed in the worker; "
+                           "identifiers take turns", GRAY)], y=table.shape[0] - 10, scale=0.45)
+        return table
+
+    def _near(self, name: str, x: float, y: float) -> Optional[IdentificationResult]:
+        # Cards move between identification passes, so reuse the result read nearest this card
+        read = self.reads.get(name)
+        if read is None:
+            return None
+        results, read_centers, _ = read
+        nearby = [(math.hypot(x - lx, y - ly), i) for i, (lx, ly) in enumerate(read_centers)]
         nearby = [n for n in nearby if n[0] < MATCH_RADIUS]
-        return min(nearby)[1] if nearby else "..."
+        return results[min(nearby)[1]] if nearby else None
+
+
+def agreement(results: List[IdentificationResult],
+              db: CardDatabase) -> Tuple[str, Tuple[int, int, int]]:
+    """The most common Top-1 among identifiers, e.g. 'Ancient Dragon 6/8'; green if a majority."""
+    ids = [r.top1_id for r in results if r.top1_id is not None]
+    if not ids:
+        return "--", GRAY
+    card_id, votes = Counter(ids).most_common(1)[0]
+    record = db.get_by_id(card_id)
+    name = record.simple_name if record else f"id {card_id}"
+    return f"{short(name, 20)} {votes}/{len(results)}", GREEN if votes * 2 > len(results) else ORANGE
 
 
 def show(images: List[np.ndarray]) -> None:
@@ -492,7 +681,8 @@ def parse_args() -> argparse.Namespace:
         description="Debug the detectors and identifiers on a live camera or still images.")
     parser.add_argument("--mode", choices=["detector", "identifier", "full"], required=True)
     parser.add_argument("--detector", choices=DETECTORS, default="classical")
-    parser.add_argument("--identifier", choices=IDENTIFIERS, default="ocr")
+    parser.add_argument("--identifier", choices=IDENTIFIERS + ["all"], default="ocr",
+                        help="'all' compares every identifier except the *_exhaustive ones")
     parser.add_argument("--device", help="camera.yaml device profile (default: auto by OS)")
     parser.add_argument("--camera", type=int, help="override the profile's camera index")
     parser.add_argument("--image", type=Path, help="image file or folder to use instead of a camera")
