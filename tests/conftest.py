@@ -1,8 +1,9 @@
 """Shared pytest fixtures: an isolated paths.yaml, synthetic card crops and a temporary catalog."""
 from __future__ import annotations
 
-# Import the package before anything imports torch: src/__init__.py sets
-# PYTORCH_ENABLE_MPS_FALLBACK, which PyTorch only reads when it is first imported.
+# Import the package before anything imports torch or faiss: src/__init__.py sets
+# PYTORCH_ENABLE_MPS_FALLBACK, which PyTorch only reads when it is first imported, and on macOS
+# links faiss's OpenMP runtime to torch's, which must happen before faiss loads.
 import src  # noqa: F401  (keep above every other project / third-party import)
 
 import sqlite3  # noqa: E402
