@@ -11,12 +11,14 @@ from benchmark.yaml's `identifiers`.
 from __future__ import annotations
 
 import argparse
+import json
 import pickle
 import sys
 from pathlib import Path
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, Tuple
 
 import cv2
+import faiss
 import imagehash
 import numpy as np
 from PIL import Image
@@ -25,8 +27,13 @@ from tqdm import tqdm
 # Make `src` importable when run as a script from any directory
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# The identifiers build their query detectors / embeddings and read their indices with these same
+# helpers, so the index files written here always match what they expect
+from src.identification.features import build_global_index, create_detector, write_global_index
+from src.identification.foundation import FoundationIdentifier, build_embedding_index, meta_path
 from src.utils.config import ProjectConfig, load_project_config
 from src.utils.db import CardDatabase, CardRecord
+from src.utils.device import clear_memory
 
 INDEX_NAMES = ["phash", "sift", "orb", "dinov3", "radio"]
 
@@ -83,10 +90,6 @@ def build_features_index(
     SIFT descriptors are whole numbers 0-255, so storing them as uint8 is lossless and 4x
     smaller; convert back with desc.astype(np.float32) before L2 matching.
     """
-    # The identifier creates its query detector and reads the global index with the same
-    # helpers, so both sides always agree
-    from src.identification.features import build_global_index, create_detector, write_global_index
-
     feat_cfg = cfg.benchmark["identifiers"]["features"]
     max_keypoints = int(feat_cfg["max_keypoints"])
     detector = create_detector(algorithm, max_keypoints)
@@ -134,15 +137,6 @@ def build_faiss_index(
     """Embeds every reference card with DINOv3 or RADIO and saves an exact cosine FAISS index
     (.faiss), its row -> card id mapping (.ids.npy) and the settings it was built with
     (.meta.json), which the identifier checks against the config on load."""
-    import json
-
-    import faiss
-
-    # The identifier embeds queries and builds the index with the same code, so both sides agree
-    from src.identification.foundation import FoundationIdentifier, build_embedding_index, meta_path
-
-    from src.utils.device import clear_memory
-
     identifier = FoundationIdentifier(db, cfg.paths, cfg.benchmark, model_name=model_name,
                                       camera_cfg=cfg.camera, load_index=False)
     print(f"Embedding with {model_name.upper()} on {identifier.device}")
@@ -180,15 +174,6 @@ def build_faiss_index(
           f"({len(ids)} vectors, {index.d}-d)")
 
 
-def foundation_implemented() -> Optional[str]:
-    """None if FoundationIdentifier exists, else the reason it can't be used."""
-    try:
-        from src.identification.foundation import FoundationIdentifier  # noqa: F401
-    except ImportError as exc:
-        return str(exc)
-    return None
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build Stage 2 lookup indices for Visionborn.")
     parser.add_argument(
@@ -215,13 +200,6 @@ def main() -> None:
             faiss_path = indices_dir / cfg.paths["indices"][f"{name}_faiss"]
             build_features_index(db, cfg, name, output_path, faiss_path)
         else:
-            missing = foundation_implemented()
-            if missing:
-                message = f"Skipping {name}: FoundationIdentifier isn't implemented yet ({missing})."
-                if args.index != "all":
-                    sys.exit(message)
-                print(message)
-                continue
             build_faiss_index(db, cfg, name, output_path)
 
     print("Index building completed.")

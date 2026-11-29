@@ -8,6 +8,9 @@ import cv2
 import faiss
 import numpy as np
 import torch
+from safetensors.torch import load_file
+from transformers import AutoConfig, AutoModel
+from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from src.identification.base import BaseIdentifier, IdentificationResult
 from src.utils.config import get_config
@@ -111,8 +114,6 @@ class FoundationIdentifier(BaseIdentifier):
 
     def _load_model(self) -> torch.nn.Module:
         """Loads the local weights (offline: nothing is downloaded)."""
-        from transformers import AutoConfig, AutoModel
-
         if not (self.model_dir / "config.json").exists():
             raise FileNotFoundError(f"No {self.model_name} weights in {self.model_dir}.")
         model_dir = str(self.model_dir)
@@ -123,9 +124,6 @@ class FoundationIdentifier(BaseIdentifier):
             # RADIO ships its own model code (hf_model.py etc.) next to its weights. That code
             # predates transformers 5 (it never calls post_init()), so from_pretrained fails on
             # it; build the module from its config and load the weights strictly instead.
-            from safetensors.torch import load_file
-            from transformers.dynamic_module_utils import get_class_from_dynamic_module
-
             config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True, local_files_only=True)
             model_cls = get_class_from_dynamic_module("hf_model.RADIOModel", model_dir, local_files_only=True)
             model = model_cls(config)

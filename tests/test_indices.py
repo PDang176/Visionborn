@@ -13,6 +13,7 @@ from pathlib import Path
 import faiss
 import numpy as np
 import pytest
+import torch
 
 from src.identification.features import FeatureIdentifier, build_global_index, write_global_index
 from src.identification.foundation import FoundationIdentifier, build_embedding_index, meta_path
@@ -365,7 +366,6 @@ def test_foundation_device_cpu_override(db, mock_paths, sample_card_ids, no_mode
 
 def test_foundation_device_defaults_to_config(db, mock_paths, sample_card_ids, no_model, monkeypatch):
     """Without the argument, runtime.device from benchmark.yaml decides."""
-    import torch
     write_foundation(mock_paths, "dinov3", sample_card_ids, 384)
     bench = {**cfg.benchmark, "runtime": {**cfg.benchmark["runtime"], "device": "cpu"}}
     assert FoundationIdentifier(db, mock_paths, bench, model_name="dinov3",
@@ -377,7 +377,6 @@ def test_foundation_device_defaults_to_config(db, mock_paths, sample_card_ids, n
 
 
 def test_foundation_device_override_beats_config(db, mock_paths, sample_card_ids, no_model, monkeypatch):
-    import torch
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     write_foundation(mock_paths, "dinov3", sample_card_ids, 384)
     bench = {**cfg.benchmark, "runtime": {**cfg.benchmark["runtime"], "device": "cuda"}}
@@ -388,7 +387,6 @@ def test_foundation_device_override_beats_config(db, mock_paths, sample_card_ids
 
 def test_foundation_unavailable_gpu_override_raises(db, mock_paths, sample_card_ids, no_model, monkeypatch):
     """Asking for a GPU the machine lacks fails loudly instead of quietly timing the CPU."""
-    import torch
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     write_foundation(mock_paths, "dinov3", sample_card_ids, 384)
     with pytest.raises(RuntimeError, match="CUDA is not available"):
