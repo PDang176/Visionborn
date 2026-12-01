@@ -101,7 +101,8 @@ Visionborn/
 │                             # models/ (but *.onnx) & results/
 ├── breakdown.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
 ├── folder_structure.md       # This file
-├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev extra & pytest config
-├── requirements.txt          # Minimum-version Python 3.14 packages (+ CUDA torch install note)
-└── README.md                 # One-line project description
+├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev group,
+│                             # uv CUDA torch index (Windows) & pytest config
+├── uv.lock                   # Exact versions for every platform (commit it; `uv sync` installs from it)
+└── README.md                 # Project description & uv setup
 ```

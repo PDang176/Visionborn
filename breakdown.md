@@ -399,8 +399,8 @@ All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
 
 | Machine | Device | Precision | Notes |
 | --- | --- | --- | --- |
-| Windows + NVIDIA (this PC) | `cuda` | FP16 (autocast) | Needs a CUDA torch build; torch 2.15 is only published for `cu132` (see `requirements.txt`) |
-| Apple Silicon Mac | `mps` | FP32 | Plain `pip install` torch includes MPS. Any op without an MPS kernel runs on the CPU instead of crashing, because `src/__init__.py` sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before torch is imported. `get_device()` warns if it's off |
+| Windows + NVIDIA (this PC) | `cuda` | FP16 (autocast) | Needs a CUDA torch build; torch 2.15 is only published for `cu132`; `uv sync` installs it from that index (see `pyproject.toml`) |
+| Apple Silicon Mac | `mps` | FP32 | The standard PyPI torch that `uv sync` installs includes MPS. Any op without an MPS kernel runs on the CPU instead of crashing, because `src/__init__.py` sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before torch is imported. `get_device()` warns if it's off |
 | Anything else | `cpu` | FP32 | — |
 
 - Setting `device: cuda` or `mps` explicitly raises an error if that backend is missing, rather than quietly falling back to the CPU.

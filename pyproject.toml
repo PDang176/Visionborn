@@ -7,9 +7,10 @@ name = "Visionborn"
 version = "0.1.0"
 description = "Offline empirical computer vision benchmark for Disney Lorcana card detection and identification."
 readme = "README.md"
-# Matches requirements.txt, whose minimum versions are the first with Python 3.14 wheels
+# Minimum versions below are the first with Python 3.14 wheels for Windows x64 and macOS arm64
 requires-python = ">=3.14"
-# Keep in sync with requirements.txt (that file also documents the CUDA torch install)
+# Install with `uv sync` (see README). torch/torchvision come from the CUDA index on Windows
+# via [tool.uv.sources] below; macOS gets the standard PyPI wheels, which include MPS.
 dependencies = [
     # Core vision
     "numpy>=2.3.2",
@@ -41,10 +42,22 @@ dependencies = [
     "seaborn>=0.13.2",
 ]
 
-[project.optional-dependencies]
+# Installed by `uv sync` by default; skip with `uv sync --no-dev`
+[dependency-groups]
 dev = [
     "pytest>=8.3.0",
 ]
+
+# Windows: CUDA torch builds. torch 2.15 is only published for cu132 (cu126/cu130 stop at
+# torch 2.14; cu124 and older have no Python 3.14 builds). Other platforms use PyPI.
+[tool.uv.sources]
+torch = { index = "pytorch-cu132", marker = "sys_platform == 'win32'" }
+torchvision = { index = "pytorch-cu132", marker = "sys_platform == 'win32'" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
 
 [tool.setuptools.packages.find]
 where = ["."]
