@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
+import cv2
 import numpy as np
 
 
@@ -43,3 +44,40 @@ class BaseDetector(ABC):
             List of DetectedCard instances sorted by descending confidence/area.
         """
         raise NotImplementedError
+
+
+def order_corners(pts: np.ndarray) -> np.ndarray:
+    """Order 4 corner points clockwise as [TL, TR, BR, BL].
+
+    Sorts by angle around the centroid rather than by x+y / y-x, which can pick the same point
+    twice when a card sits near 45 degrees.
+    """
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    center = pts.mean(axis=0)
+    # Image y points down, so increasing atan2 angle runs clockwise on screen
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    pts = pts[np.argsort(angles)]
+    # Start at the top-left (smallest x + y)
+    return np.roll(pts, -int(np.argmin(pts.sum(axis=1))), axis=0)
+
+
+def warp_card(frame: np.ndarray, corners: np.ndarray, width: int, height: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Warp a card's 4 frame corners to an upright width x height crop.
+
+    Returns (crop, source corners used), the corners in the order that maps to the crop's
+    [TL, TR, BR, BL].
+    """
+    src_pts = order_corners(corners)
+    tl, tr, _, bl = src_pts
+
+    # A card lying sideways (exerted, or a location) has its long edge across: start the
+    # corners at its bottom-left so the warp also turns it 90 degrees clockwise
+    if np.linalg.norm(tr - tl) > np.linalg.norm(bl - tl):
+        src_pts = np.roll(src_pts, 1, axis=0)
+
+    # Every card is warped to the same upright size, so downstream crops and descriptors
+    # see a consistent scale no matter how far the card is from the camera
+    dst_pts = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]],
+                       dtype=np.float32)
+    matrix = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    return cv2.warpPerspective(frame, matrix, (width, height)), src_pts

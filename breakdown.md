@@ -99,7 +99,7 @@ The lookup indices built from these are in §3.
 | `det.onnx`, `cls.onnx`, `rec.onnx` | RapidOCR text detection, angle classification and recognition (16 MB total) | `ocr` |
 | `dinov3/` | DINOv3 ViT-S/16 (86 MB), fine-tuned for MTG/Pokémon card retrieval with augmentations (blur, perspective, color). 224×224 input, 384-d CLS embedding | `dinov3` |
 | `radio/` | NVIDIA RADIOv2.5-B (393 MB) plus its own model code (`hf_model.py` etc.). General-purpose, not card-tuned | `radio` |
-| `yolo_obb_best.pt` | Planned YOLO OBB weights. **Missing** | `yolo_obb` |
+| `best.pt` | Lorcana YOLO26 OBB weights from `scripts/02c_train_yolo_obb.py`. **Not trained yet** | `yolo_obb` |
 
 ### 2.6 Tests (`tests/`)
 

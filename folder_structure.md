@@ -25,12 +25,15 @@ Visionborn/
 │   │   ├── radio.faiss       # L2-normalized 2304-d RADIO embeddings (exact inner product)
 │   │   ├── radio.ids.npy     # Card id for each row of radio.faiss
 │   │   └── radio.meta.json   # Model, input size & embedding dim the index was built with
+│   ├── detector/             # YOLO-OBB detector training data (02b / 02c)
+│   │   ├── backgrounds/      # Optional card-free table / playmat photos
+│   │   └── yolo_obb_dataset/ # train/ & val/ (images + OBB labels), lorcana_obb.yaml, preview/
 │   └── eval_captures/        # Ground-truth tabletop video feeds (empty so far)
 │       ├── usb_webcam_1080p/ # Recordings + ground-truth JSONs
 │       └── iphone_16/        # Recordings + ground-truth JSONs
 │
 ├── models/                   # Local model weights (git-ignored except the .onnx files)
-│   ├── yolo_obb_best.pt      # Exported Roboflow YOLO-OBB weights
+│   ├── best.pt               # Lorcana YOLO26 OBB detector from 02c (paths.yaml yolo_obb_weights)
 │   ├── det.onnx              # RapidOCR text detection model
 │   ├── cls.onnx              # RapidOCR text angle classification model
 │   ├── rec.onnx              # RapidOCR text recognition model
@@ -40,6 +43,8 @@ Visionborn/
 ├── scripts/                  # CLI entry points (run in order)
 │   ├── 01_ingest_catalog.py  # Parse allCards.json -> SQLite DB & download images/
 │   ├── 02_build_indices.py   # Precompute pHash, SIFT, ORB, DINOv3 & RADIO indices
+│   ├── 02b_generate_detector_scenes.py # Synthetic Lorcana scenes -> YOLO-OBB train/val dataset
+│   ├── 02c_train_yolo_obb.py # Train YOLO26 OBB on that dataset -> models/best.pt
 │   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips (commented out, pending rework)
 │   ├── 03b_live_sandbox.py   # Live camera / still-image debugger for detectors & identifiers
 │   ├── 04_run_benchmark.py   # Execute 2x4 pipeline permutations
@@ -82,12 +87,14 @@ Visionborn/
 │   ├── test_homography.py    # Verify 4-point perspective unskewing (commented out, pending rework)
 │   ├── test_ocr_crops.py     # Verify title crop alignment per set & OCR accuracy
 │   ├── test_indices.py       # Verify Stage 2 indices align 1-to-1 with SQLite ids & fail cleanly when missing
-│   └── test_corruptions.py   # Verify synthetic degradation transforms
+│   ├── test_corruptions.py   # Verify synthetic degradation transforms
+│   └── test_synthetic.py     # Verify 02b's synthetic scenes & their OBB labels
 │
 ├── results/                  # Logged outputs (git-ignored)
 │   ├── raw_logs/             # Per-frame latency & prediction CSVs
 │   ├── summary_tables/       # Aggregated matrices for Section 7.5
 │   ├── figures/              # Degradation & latency breakdown plots
+│   ├── detector_runs/        # YOLO-OBB training runs from 02c + cached pretrained checkpoint
 │   └── test_ocr_crops/       # name_crops.png montage saved by test_ocr_crops.py
 │
 ├── .gitignore                # Excludes .venv, caches, *.db, data/ (but allCards.json),

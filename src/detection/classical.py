@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from src.detection.base import BaseDetector, DetectedCard
+from src.detection.base import BaseDetector, DetectedCard, warp_card
 from src.utils.config import get_config
 
 
@@ -62,47 +62,10 @@ class ClassicalDetector(BaseDetector):
         self.detect_width = detect_width
 
         self._clahe = cv2.createCLAHE(clipLimit=self.clahe_clip_limit, tileGridSize=self.clahe_tile_grid)
-        self._dst_points = np.array(
-            [
-                [0, 0],
-                [self.target_width - 1, 0],
-                [self.target_width - 1, self.target_height - 1],
-                [0, self.target_height - 1],
-            ],
-            dtype=np.float32,
-        )
-
-    @staticmethod
-    def _order_points(pts: np.ndarray) -> np.ndarray:
-        """Order 4 corner points consistently as [TL, TR, BR, BL]."""
-        rect = np.zeros((4, 2), dtype=np.float32)
-
-        # Top-left has smallest (x + y); bottom-right has largest (x + y)
-        s = pts.sum(axis=1)
-        rect[0] = pts[np.argmin(s)]
-        rect[2] = pts[np.argmax(s)]
-
-        # Top-right has smallest (y - x); bottom-left has largest (y - x)
-        diff = np.diff(pts, axis=1)
-        rect[1] = pts[np.argmin(diff)]
-        rect[3] = pts[np.argmax(diff)]
-        return rect
 
     def _warp_quad(self, frame: np.ndarray, box: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Warp a card's corners to an upright crop. Returns (crop, source corners used)."""
-        src_pts = self._order_points(box)
-        tl, tr, _, bl = src_pts
-
-        # A card lying sideways (exerted, or a location) has its long edge across: start the
-        # corners at its bottom-left so the warp also turns it 90 degrees clockwise
-        if np.linalg.norm(tr - tl) > np.linalg.norm(bl - tl):
-            src_pts = np.roll(src_pts, 1, axis=0)
-
-        # Every card is warped to the same upright size, so downstream crops and descriptors
-        # see a consistent scale no matter how far the card is from the camera
-        matrix = cv2.getPerspectiveTransform(src_pts, self._dst_points)
-        warped = cv2.warpPerspective(frame, matrix, (self.target_width, self.target_height))
-        return warped, src_pts
+        return warp_card(frame, box, self.target_width, self.target_height)
 
     def _edge_pipeline(self, img: np.ndarray) -> Dict[str, np.ndarray]:
         """Lighting normalization through closed edges, keyed by step name."""

@@ -17,13 +17,20 @@ indices:
 
 # Local predownloaded model weights
 models:
-  yolo_obb_weights: "models/yolo_obb_best.pt"
+  yolo_obb_weights: "models/best.pt"   # Lorcana YOLO26 OBB detector, written by scripts/02c_train_yolo_obb.py
   rapidocr:
     det_model_path: "models/det.onnx"
     cls_model_path: "models/cls.onnx"
     rec_model_path: "models/rec.onnx"
   dinov3_dir: "models/dinov3"
   radio_dir: "models/radio"
+
+# YOLO26 OBB detector training on synthetic Lorcana scenes (scripts/02b & 02c)
+detector_training:
+  backgrounds_dir: "data/detector/backgrounds"     # card-free table / playmat photos (optional)
+  dataset_dir: "data/detector/yolo_obb_dataset"   # train/, val/, lorcana_obb.yaml
+  runs_dir: "results/detector_runs"               # 02c run folders + cached pretrained checkpoint
+  base_model: "yolo26n-obb.pt"                    # pretrained start point; downloaded once into runs_dir
 
 # Evaluation datasets & output logs
 evaluation:
