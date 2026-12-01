@@ -46,10 +46,15 @@ eggs/
 # everything else in data/ is downloaded, generated or recorded locally.
 /data/*
 !/data/allCards.json
+!/data/photos
+!/data/detector/
+/data/detector/*
+!/data/detector/backgrounds/
 
 # Model weights. The RapidOCR .onnx models stay tracked; trained weights do not.
 /models/*
 !/models/*.onnx
+!/models/*.pt
 
 # Benchmark outputs (scripts/04_run_benchmark.py, scripts/05_generate_plots.py)
 /results/
