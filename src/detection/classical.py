@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from src.detection.base import BaseDetector, DetectedCard, warp_card
+from src.detection.occlusion import mask_overlapping_cards
 from src.utils.config import get_config
 
 
@@ -53,6 +54,7 @@ class ClassicalDetector(BaseDetector):
         self.morph_kernel: int = 5
         # The photo's own frame can pass every shape check, so skip near-full-image boxes
         self.max_area_ratio: float = 0.9
+        self.mask_overlaps: bool = bool(benchmark_cfg["detectors"].get("mask_overlaps", True))
         # Hull area / rotated-rect area a real card outline reaches (see _find_cards)
         self.min_rectangularity: float = 0.9
 
@@ -185,4 +187,7 @@ class ClassicalDetector(BaseDetector):
         """Detect cards in `frame` and warp each to 360x503 BGR, largest first."""
         if frame is None or frame.size == 0:
             return []
-        return self.edge_detection(frame)[1]
+        detections = self.edge_detection(frame)[1]
+        if self.mask_overlaps:
+            mask_overlapping_cards(frame, detections)
+        return detections

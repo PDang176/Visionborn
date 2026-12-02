@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -124,9 +125,14 @@ class FoundationIdentifier(BaseIdentifier):
             # RADIO ships its own model code (hf_model.py etc.) next to its weights. That code
             # predates transformers 5 (it never calls post_init()), so from_pretrained fails on
             # it; build the module from its config and load the weights strictly instead.
-            config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True, local_files_only=True)
-            model_cls = get_class_from_dynamic_module("hf_model.RADIOModel", model_dir, local_files_only=True)
-            model = model_cls(config)
+            # Its eradio_model.py still imports timm.models.layers / timm.models.registry, which
+            # timm flags with a FutureWarning on every load; that code isn't ours to update
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=FutureWarning,
+                                        message=r"Importing from timm\.models\.(layers|registry) is deprecated")
+                config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True, local_files_only=True)
+                model_cls = get_class_from_dynamic_module("hf_model.RADIOModel", model_dir, local_files_only=True)
+                model = model_cls(config)
             model.load_state_dict(load_file(self.model_dir / "model.safetensors"), strict=True)
         return model.to(self.device).eval()
 

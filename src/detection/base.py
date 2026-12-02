@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -22,12 +22,16 @@ class DetectedCard:
             are the card's own corners, not the frame's top-left-first order.
         confidence: Detector confidence score in [0.0, 1.0]; 1.0 for detectors without one.
         metadata: Optional detector diagnostics (e.g., contour area ratio, OBB angle).
+        visible_mask: uint8 mask the size of rectified_crop, 255 where the card itself shows,
+            0 where another detected card lies on top of it (that area of rectified_crop is
+            blacked out). None until occlusion masking runs.
     """
 
     rectified_crop: np.ndarray
     quad_points: np.ndarray
     confidence: float = 1.0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    visible_mask: Optional[np.ndarray] = None
 
 
 class BaseDetector(ABC):
@@ -65,9 +69,12 @@ def warp_card(frame: np.ndarray, corners: np.ndarray, width: int, height: int) -
     """Warp a card's 4 frame corners to an upright width x height crop.
 
     Returns (crop, source corners used), the corners in the order that maps to the crop's
-    [TL, TR, BR, BL].
+    [TL, TR, BR, BL]. Raises ValueError for a degenerate quad (collinear or repeated corners),
+    which has no meaningful perspective transform.
     """
     src_pts = order_corners(corners)
+    if abs(cv2.contourArea(src_pts)) < 1.0:
+        raise ValueError(f"Degenerate card quad (zero area): {src_pts.tolist()}")
     tl, tr, _, bl = src_pts
 
     # A card lying sideways (exerted, or a location) has its long edge across: start the

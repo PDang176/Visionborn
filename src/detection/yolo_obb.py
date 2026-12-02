@@ -6,6 +6,7 @@ import numpy as np
 from ultralytics import YOLO
 
 from src.detection.base import BaseDetector, DetectedCard, warp_card
+from src.detection.occlusion import mask_overlapping_cards
 from src.utils.config import ROOT_DIR, get_config
 from src.utils.device import get_device, supports_fp16
 
@@ -20,6 +21,8 @@ class YOLOOBBDetector(BaseDetector):
       2. Each box's 4 corners (full-resolution frame pixels) ordered [TL, TR, BR, BL], rotated
          for sideways cards, and warped to the same upright size as the classical detector
          (default 360x503), so identifiers see identical crops from either detector.
+      3. Occlusion masking (benchmark.yaml detectors.mask_overlaps): where two cards overlap,
+         the one underneath gets the top card's area filled in its crop (src/detection/occlusion.py).
     """
 
     def __init__(
@@ -41,6 +44,7 @@ class YOLOOBBDetector(BaseDetector):
         self.conf_threshold: float = float(yolo_cfg["conf_threshold"])
         self.iou_threshold: float = float(yolo_cfg["iou_threshold"])
         self.imgsz: int = int(yolo_cfg["imgsz"])
+        self.mask_overlaps: bool = bool(benchmark_cfg["detectors"].get("mask_overlaps", True))
 
         runtime = benchmark_cfg["runtime"]
         self.device = get_device(device or str(runtime["device"]))
@@ -81,7 +85,10 @@ class YOLOOBBDetector(BaseDetector):
         detections = []
         for i in np.argsort(-confs):
             # Straighten the card, cut from the full-resolution frame
-            crop, quad = warp_card(frame, corners[i], self.target_width, self.target_height)
+            try:
+                crop, quad = warp_card(frame, corners[i], self.target_width, self.target_height)
+            except ValueError:
+                continue  # a collapsed box has nothing to warp
             # Upright bounding box, clipped: a card at the frame's edge gets corners outside it
             h, w = frame.shape[:2]
             x0, y0 = np.clip(corners[i].min(axis=0), 0, (w, h))
@@ -99,4 +106,6 @@ class YOLOOBBDetector(BaseDetector):
                     "class_name": self.class_names.get(int(classes[i]), str(classes[i])),
                 },
             ))
+        if self.mask_overlaps:
+            mask_overlapping_cards(frame, detections)
         return detections

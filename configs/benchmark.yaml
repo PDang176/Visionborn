@@ -7,6 +7,7 @@ runtime:
 
 # Detection hyperparameters
 detectors:
+  mask_overlaps: true             # Fill the parts of a card's crop that another detected card lies on top of
   classical:
     clahe_clip_limit: 2.0
     canny_thresholds: [50, 150]
