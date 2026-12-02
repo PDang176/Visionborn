@@ -1,7 +1,8 @@
 """Generate a synthetic YOLO-OBB dataset of Lorcana cards on tabletops, for scripts/02c_train_yolo_obb.py.
 
-    python scripts/02b_generate_detector_scenes.py                                  # 8000 train / 1000 val
-    python scripts/02b_generate_detector_scenes.py --train-count 50 --val-count 10 --preview 10
+    python scripts/02b_generate_detector_scenes.py                       # 10000 scenes: 7000 train / 1500 val / 1500 test
+    python scripts/02b_generate_detector_scenes.py --total 20000 --split 0.8 0.1 0.1
+    python scripts/02b_generate_detector_scenes.py --total 100 --preview 10   # quick look
 
 Every scene pastes reference scans (paths.yaml database.reference_images_dir) onto a table at
 known corners, so labels are exact and nothing is annotated by hand:
@@ -15,19 +16,27 @@ known corners, so labels are exact and nothing is annotated by hand:
   2. Cards: the scans are full-bleed rectangles, so each gets an anti-aliased rounded-corner
      alpha mask (die-cut corners), brightness / contrast shifts, optional sleeve or foil glare
      and an optional coloured sleeve rim.
-  3. Placement: random centre, size and any rotation (cards are seen exerted and from across
-     the table), retried until no card is more than 38% covered by the others.
+  3. Placement: half the scenes (--overlap-layout-probability) are laid out like a real game,
+     with most cards pushed against an earlier one: rows of cards in play, exerted cards turned
+     90 degrees, stacks / piles, and fanned hands. The rest scatter cards at a random centre,
+     size and rotation. Either way, a card is only kept if no card ends up more than 55%
+     covered (--max-covered) by the cards and objects on top of it.
+     Occluders: some scenes (--occluder-probability) also get hands, dice or lore tokens lying
+     over cards, inside the same coverage limit.
   4. Camera: most scenes get one shared tilt (perspective + rotation), as a webcam over a table.
   5. Degradation: uneven lighting, white balance, low resolution, blur, noise and JPEG.
 
-Output (paths.yaml detector_training.dataset_dir):
+Output (paths.yaml detector_training.dataset_dir), --split 70/15/15 of --total by default:
     train/images/train_00000.jpg   train/labels/train_00000.txt   # class x1 y1 ... x4 y4, in [0, 1]
-    val/images/...                 val/labels/...
-    lorcana_obb.yaml               # Ultralytics dataset config
-    train_scenes.jsonl, val_scenes.jsonl   # per-scene provenance: scans used and their corners
+    val/images/...                 val/labels/...                 # 02c picks best.pt on this
+    test/images/...                test/labels/...                # held out: tests/test_yolo_detector.py scores on it
+    lorcana_obb.yaml               # Ultralytics dataset config (train / val / test)
+    {train,val,test}_scenes.jsonl  # per-scene provenance: scans, corners, layout, occluders
     preview/                       # --preview N: first N train scenes with labels drawn
 
-Label corners are [TL, TR, BR, BL] of the card as printed. Every scene is seeded from
+Label corners are [TL, TR, BR, BL] of the card as printed, and always the whole card, even where
+other cards or objects hide part of it: the detector learns a partly covered card's full outline,
+which the perspective warp needs. Every scene is seeded from
 (split seed, index), so scenes render in parallel and any one can be reproduced alone.
 """
 from __future__ import annotations
@@ -58,7 +67,8 @@ from src.utils.config import load_project_config
 CLASS_NAMES = ["card"]
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 NOMINAL_SCAN_HEIGHT = 2048  # LorcanaJSON scans are 1468x2048; only picks the JPEG decode scale
-SPLIT_SEEDS = {"train": 101, "val": 202}
+SPLIT_SEEDS = {"train": 101, "val": 202, "test": 303}
+SPLITS = tuple(SPLIT_SEEDS)
 CANVAS_ASPECTS = ((1, 1), (16, 9), (9, 16))  # square, landscape webcam, portrait phone
 MIN_PHOTO_SIDE = 300  # smaller "photos" are icons or thumbnails, not usable backgrounds
 
@@ -67,7 +77,9 @@ MIN_PHOTO_SIDE = 300  # smaller "photos" are icons or thumbnails, not usable bac
 class SceneSettings:
     imgsz: int = 1024                      # long side of each scene; the short side follows the aspect
     max_cards: int = 20
-    max_covered_fraction: float = 0.38     # no card may be hidden more than this by later cards
+    max_covered_fraction: float = 0.55     # no card may be hidden more than this by later cards / objects
+    overlap_layout_probability: float = 0.5  # game-like stacks / rows / fans instead of a scatter
+    occluder_probability: float = 0.3      # hands, dice or tokens lying over cards
     card_aspect: float = 63.0 / 88.0       # width / height (camera.yaml card_aspect_ratio)
     corner_radius_ratio: float = 0.042     # of card width: Lorcana's die-cut corner
     glare_probability: float = 0.45
@@ -79,7 +91,8 @@ class SceneSettings:
     def validate(self) -> None:
         if self.imgsz < 64 or self.max_cards < 1:
             raise ValueError("imgsz must be >= 64 and max_cards >= 1")
-        for name in ("max_covered_fraction", "glare_probability", "sleeve_probability",
+        for name in ("max_covered_fraction", "overlap_layout_probability", "occluder_probability",
+                     "glare_probability", "sleeve_probability",
                      "camera_view_probability", "empty_scene_probability",
                      "photo_background_probability"):
             if not 0.0 <= getattr(self, name) <= 1.0:
@@ -338,27 +351,160 @@ def covered_fractions(quads: Sequence[np.ndarray]) -> List[float]:
     return fractions
 
 
+OVERLAP_LAYOUTS = ("cluster", "fan")
+
+
+def choose_layout(settings: SceneSettings, rng: random.Random) -> str:
+    """'scatter', or with overlap_layout_probability one of the game-like OVERLAP_LAYOUTS."""
+    return rng.choice(OVERLAP_LAYOUTS) if rng.random() < settings.overlap_layout_probability else "scatter"
+
+
+def fits(quads: Sequence[np.ndarray], quad: np.ndarray, width: int, height: int,
+         max_covered: float, margin: float = 2.0) -> bool:
+    """`quad` lies inside the canvas, and drawing it on top leaves no card more than max_covered hidden."""
+    lo, hi = quad.min(axis=0), quad.max(axis=0)
+    if lo[0] < margin or lo[1] < margin or hi[0] > width - margin or hi[1] > height - margin:
+        return False
+    return max(covered_fractions([*quads, quad])) <= max_covered
+
+
 def place_cards(width: int, height: int, count: int, settings: SceneSettings,
-                rng: random.Random) -> List[np.ndarray]:
-    """Random size / position / rotation per card, keeping every card mostly visible."""
+                rng: random.Random, layout: str = "scatter") -> List[np.ndarray]:
+    """Up to `count` card quads in drawing order (later cards lie on top), every card in frame
+    and none hidden more than max_covered_fraction.
+
+    scatter: independent random size, position and rotation per card.
+    cluster: one card size per scene (one camera distance); most cards are pushed against an
+        earlier card (square to it, exerted at 90 degrees or upside down) and offset by a fraction
+        of a card: rows in play, stacks and piles, so cards overlap a lot.
+    fan: a fanned hand of 3-8 cards around one pivot, then the rest as in cluster.
+    """
     short = min(width, height)
     # Crowded scenes use smaller cards so they still fit
     min_w = short * (0.11 if count > 10 else 0.15)
     max_w = short * (0.20 if count > 10 else 0.30)
-    margin = 2.0
+    base_w = rng.uniform(min_w, max_w)
     quads: List[np.ndarray] = []
+    poses: List[Tuple[float, float, float, float]] = []  # centre x, centre y, width, angle
+
+    def add(cx: float, cy: float, card_w: float, angle: float) -> None:
+        quad = card_quad((cx, cy), card_w, settings.card_aspect, angle)
+        if fits(quads, quad, width, height, settings.max_covered_fraction):
+            quads.append(quad)
+            poses.append((cx, cy, card_w, angle))
+
+    if layout == "fan":
+        pivot = (rng.uniform(0.25, 0.75) * width, rng.uniform(0.3, 0.8) * height)
+        step = rng.uniform(10.0, 22.0)
+        n = min(count, rng.randint(3, 8))
+        first = rng.uniform(-180.0, 180.0) - step * (n - 1) / 2
+        # Pivot below the card centres, so the cards' lower corners bunch together
+        radius = base_w / settings.card_aspect * rng.uniform(0.3, 0.6)
+        for k in range(n):
+            angle = first + k * step
+            a = math.radians(angle)
+            # A card's "up" direction at angle a is (sin a, -cos a), as card_quad rotates it
+            add(pivot[0] + radius * math.sin(a), pivot[1] - radius * math.cos(a), base_w, angle)
+
     for _ in range(count * 4):
         if len(quads) >= count:
             break
-        quad = card_quad((rng.uniform(0, width), rng.uniform(0, height)), rng.uniform(min_w, max_w),
-                         settings.card_aspect, rng.uniform(-180.0, 180.0))
-        lo, hi = quad.min(axis=0), quad.max(axis=0)
-        if lo[0] < margin or lo[1] < margin or hi[0] > width - margin or hi[1] > height - margin:
-            continue
-        if max(covered_fractions(quads + [quad])) > settings.max_covered_fraction:
-            continue
-        quads.append(quad)
+        if layout != "scatter" and poses and rng.random() < 0.8:
+            ax, ay, aw, angle = rng.choice(poses)
+            card_w = aw * rng.uniform(0.95, 1.05)
+            turn = rng.choice((0.0, 0.0, 90.0, -90.0, 180.0)) + rng.gauss(0.0, 6.0)
+            dist = rng.uniform(0.3, 1.0) * card_w / settings.card_aspect
+            d = rng.uniform(-math.pi, math.pi)
+            add(ax + dist * math.cos(d), ay + dist * math.sin(d), card_w, angle + turn)
+        else:
+            card_w = rng.uniform(min_w, max_w) if layout == "scatter" else base_w * rng.uniform(0.9, 1.1)
+            add(rng.uniform(0, width), rng.uniform(0, height), card_w, rng.uniform(-180.0, 180.0))
     return quads
+
+
+# ==============================================================================
+# Occluders
+# ==============================================================================
+SKIN_TONES = ((190, 210, 245), (150, 180, 225), (110, 150, 205), (80, 115, 165), (55, 80, 120))  # BGR
+OCCLUDER_KINDS = ("hand", "die", "token")
+
+
+def occluder_polygon(kind: str, center: np.ndarray, card_w: float, rng: random.Random) -> np.ndarray:
+    """A convex polygon (N x 2): a hand / finger (long ellipse), die (square) or token (disc)."""
+    if kind == "die":
+        side = card_w * rng.uniform(0.2, 0.35)
+        return cv2.boxPoints(((float(center[0]), float(center[1])), (side, side),
+                              rng.uniform(0, 90))).astype(np.float32)
+    if kind == "hand":
+        rx, ry = card_w * rng.uniform(0.3, 0.6), card_w * rng.uniform(0.8, 1.6)
+    else:
+        rx = ry = card_w * rng.uniform(0.12, 0.25)
+    t = np.linspace(0, 2 * np.pi, 32, endpoint=False)
+    a = rng.uniform(0, math.pi)
+    rot = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    return (np.stack([rx * np.cos(t), ry * np.sin(t)], axis=1) @ rot.T + center).astype(np.float32)
+
+
+def place_occluders(quads: Sequence[np.ndarray], settings: SceneSettings,
+                    rng: random.Random) -> List[Dict[str, Any]]:
+    """With occluder_probability, 1-3 hands / dice / tokens over or at the edge of cards.
+
+    One is kept only if no card ends up more than max_covered_fraction hidden by later cards and
+    objects together. A hand may reach in from outside the frame.
+    """
+    if not quads or rng.random() >= settings.occluder_probability:
+        return []
+    card_w = float(np.median([np.linalg.norm(q[1] - q[0]) for q in quads]))
+    wanted = rng.randint(1, 3)
+    occluders: List[Dict[str, Any]] = []
+    for _ in range(wanted * 6):
+        if len(occluders) >= wanted:
+            break
+        kind = rng.choice(OCCLUDER_KINDS)
+        quad = rng.choice(quads)
+        middle = quad.mean(axis=0)
+        # Somewhere between the card's middle and a little past one of its corners
+        center = middle + (quad[rng.randrange(4)] - middle) * rng.uniform(0.3, 1.3)
+        poly = occluder_polygon(kind, center, card_w, rng)
+        shapes = [*quads, *(o["poly"] for o in occluders), poly]
+        if max(covered_fractions(shapes)[:len(quads)]) > settings.max_covered_fraction:
+            continue
+        if kind == "hand":
+            color = np.array(rng.choice(SKIN_TONES), np.float32) * rng.uniform(0.85, 1.1)
+        elif kind == "die" and rng.random() < 0.5:
+            color = np.full(3, 235.0, np.float32)
+        else:
+            color = np.array([rng.randint(15, 240) for _ in range(3)], np.float32)
+        occluders.append({"kind": kind, "poly": poly, "color": color})
+    return occluders
+
+
+def draw_occluder(canvas: np.ndarray, poly: np.ndarray, color: np.ndarray, rng: random.Random) -> None:
+    """A solid object with a soft drop shadow, lit brighter toward its middle, plus texture noise.
+    Only the region around it is processed."""
+    ch, cw = canvas.shape[:2]
+    size = float(np.ptp(poly, axis=0).max())
+    pad = size * 0.1 + 4
+    x0, y0 = np.maximum(np.floor(poly.min(axis=0) - pad), 0).astype(int)
+    x1, y1 = np.minimum(np.ceil(poly.max(axis=0) + pad), (cw, ch)).astype(int)
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = canvas[y0:y1, x0:x1]
+    mask8 = np.zeros(roi.shape[:2], np.uint8)
+    cv2.fillPoly(mask8, [np.round(poly - (x0, y0)).astype(np.int32)], 255, cv2.LINE_AA)
+    mask = mask8.astype(np.float32) / 255.0
+
+    shift = size * 0.03 + 2
+    shadow = cv2.warpAffine(mask, np.float32([[1, 0, shift], [0, 1, shift]]), mask.shape[::-1])
+    shadow = cv2.GaussianBlur(shadow, (0, 0), max(1.0, size * 0.03)) * rng.uniform(0.25, 0.45)
+    out = roi.astype(np.float32) * (1.0 - shadow[..., None])
+
+    depth = cv2.distanceTransform((mask8 > 127).astype(np.uint8), cv2.DIST_L2, 5)
+    shade = 0.7 + 0.4 * np.clip(depth / (depth.max() + 1e-6), 0, 1)
+    noise = np.random.default_rng(rng.randrange(2**32)).normal(0, 6.0, out.shape)
+    fill = color * shade[..., None] + noise
+    out = fill * mask[..., None] + out * (1.0 - mask[..., None])
+    roi[:] = np.clip(out, 0, 255).astype(np.uint8)
 
 
 def project_quads(quads: List[np.ndarray], width: int, height: int,
@@ -485,10 +631,13 @@ def render_scene(index: int, seed: int, card_paths: Sequence[Path], backgrounds:
                                         settings.photo_background_probability, rng)
 
     count = 0 if rng.random() < settings.empty_scene_probability else rng.randint(1, settings.max_cards)
-    quads = place_cards(width, height, count, settings, rng) if count else []
+    layout = choose_layout(settings, rng)
+    quads = place_cards(width, height, count, settings, rng, layout) if count else []
     tilted = bool(quads) and rng.random() < settings.camera_view_probability
     if tilted:
         quads = project_quads(quads, width, height, rng)
+    # In image space, after the camera tilt, so the coverage check sees what the camera sees
+    occluders = place_occluders(quads, settings, rng)
 
     cards = []
     for quad, path in zip(quads, rng.sample(list(card_paths), k=len(quads))):
@@ -500,8 +649,13 @@ def render_scene(index: int, seed: int, card_paths: Sequence[Path], backgrounds:
         cards.append({"scan": Path(path).as_posix(), "sleeved": sleeved,
                       "quad": np.round(quad, 3).tolist()})
 
-    record = {"width": width, "height": height, "background": bg_source, "tilted": tilted,
-              "cards": cards}
+    for occ in occluders:
+        draw_occluder(canvas, occ["poly"], occ["color"], rng)
+
+    record = {"width": width, "height": height, "background": bg_source, "layout": layout,
+              "tilted": tilted, "cards": cards,
+              "occluders": [{"kind": o["kind"], "poly": np.round(o["poly"], 1).tolist()}
+                            for o in occluders]}
     return degrade_full_scene(canvas, rng), record
 
 
@@ -512,9 +666,12 @@ def scene_labels(record: Dict[str, Any]) -> str:
 
 
 def draw_labels(image: np.ndarray, record: Dict[str, Any]) -> np.ndarray:
-    """Preview: each label in green, its TL corner (card as printed) marked red."""
+    """Preview: each label in green, its TL corner (card as printed) marked red, occluders blue."""
     view = image.copy()
     t = max(2, round(min(view.shape[:2]) / 400))
+    for occ in record.get("occluders", []):
+        poly = np.round(np.array(occ["poly"])).astype(np.int32)
+        cv2.polylines(view, [poly], True, (255, 0, 0), t, cv2.LINE_AA)
     for card in record["cards"]:
         quad = np.round(np.array(card["quad"])).astype(np.int32)
         cv2.polylines(view, [quad], True, (0, 255, 0), t, cv2.LINE_AA)
@@ -565,8 +722,8 @@ def write_dataset_yaml(out_dir: Path) -> Path:
     yaml_path.write_text(
         "# Written by scripts/02b_generate_detector_scenes.py\n"
         f"path: {json.dumps(out_dir.resolve().as_posix())}\n"
-        "train: train/images\nval: val/images\n"
-        f"names:\n{names}", encoding="utf-8")
+        + "".join(f"{split}: {split}/images\n" for split in SPLITS)
+        + f"names:\n{names}", encoding="utf-8")
     return yaml_path
 
 
@@ -579,12 +736,17 @@ def main() -> None:
     parser.add_argument("--images-dir", type=Path, default=cfg.path("database", "reference_images_dir"))
     parser.add_argument("--backgrounds-dir", type=Path, default=cfg.resolve_path(train_cfg["backgrounds_dir"]))
     parser.add_argument("--out-dir", type=Path, default=cfg.resolve_path(train_cfg["dataset_dir"]))
-    parser.add_argument("--train-count", type=int, default=8000)
-    parser.add_argument("--val-count", type=int, default=1000)
+    parser.add_argument("--total", type=int, default=10000, help="Scenes across all three splits")
+    parser.add_argument("--split", type=float, nargs=3, default=(0.70, 0.15, 0.15),
+                        metavar=("TRAIN", "VAL", "TEST"), help="Split shares (normalized to sum to 1)")
     parser.add_argument("--imgsz", type=int, default=d.imgsz, help="Long side of each scene")
     parser.add_argument("--max-cards", type=int, default=d.max_cards)
     parser.add_argument("--max-covered", type=float, default=d.max_covered_fraction,
-                        help="Largest fraction of a card other cards may cover")
+                        help="Largest fraction of a card other cards and objects may cover")
+    parser.add_argument("--overlap-layout-probability", type=float, default=d.overlap_layout_probability,
+                        help="Share of scenes laid out as stacks / rows / fans instead of a scatter")
+    parser.add_argument("--occluder-probability", type=float, default=d.occluder_probability,
+                        help="Share of scenes with hands, dice or tokens over cards")
     parser.add_argument("--glare-probability", type=float, default=d.glare_probability)
     parser.add_argument("--sleeve-probability", type=float, default=d.sleeve_probability)
     parser.add_argument("--camera-view-probability", type=float, default=d.camera_view_probability)
@@ -596,11 +758,18 @@ def main() -> None:
     parser.add_argument("--preview", type=int, default=12, help="Save the first N train scenes with labels drawn")
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing dataset in --out-dir")
     args = parser.parse_args()
-    if args.train_count <= 0 or args.val_count <= 0:
-        parser.error("--train-count and --val-count must be positive")
+    if any(share < 0 for share in args.split) or sum(args.split) <= 0:
+        parser.error("--split shares must be >= 0 and not all 0")
+    shares = [share / sum(args.split) for share in args.split]
+    val_count, test_count = round(args.total * shares[1]), round(args.total * shares[2])
+    counts = dict(zip(SPLITS, (args.total - val_count - test_count, val_count, test_count)))
+    if min(counts.values()) <= 0:
+        parser.error(f"--total {args.total} with --split {args.split} leaves an empty split: {counts}")
 
     settings = SceneSettings(
         imgsz=args.imgsz, max_cards=args.max_cards, max_covered_fraction=args.max_covered,
+        overlap_layout_probability=args.overlap_layout_probability,
+        occluder_probability=args.occluder_probability,
         card_aspect=float(cfg.camera["rectification"]["card_aspect_ratio"]),
         glare_probability=args.glare_probability, sleeve_probability=args.sleeve_probability,
         camera_view_probability=args.camera_view_probability,
@@ -640,13 +809,14 @@ def main() -> None:
     else:
         bg_text = f"no photos in {args.backgrounds_dir} (synthetic backgrounds only)"
     print(f"{len(card_paths)} card scans, {bg_text}, {args.workers} workers -> {args.out_dir}")
+    print("Scenes: " + " / ".join(f"{n} {split}" for split, n in counts.items()))
     with ProcessPoolExecutor(args.workers, initializer=_init_worker,
                              initargs=(card_paths, backgrounds, settings)) as pool:
-        build_split(pool, "train", args.train_count, args.out_dir, args.preview)
-        build_split(pool, "val", args.val_count, args.out_dir, 0)
+        for split, n in counts.items():
+            build_split(pool, split, n, args.out_dir, args.preview if split == "train" else 0)
 
     (args.out_dir / "settings.json").write_text(json.dumps(
-        {"train_count": args.train_count, "val_count": args.val_count, "split_seeds": SPLIT_SEEDS,
+        {**{f"{split}_count": n for split, n in counts.items()}, "split_seeds": SPLIT_SEEDS,
          "images_dir": str(args.images_dir), "card_scans": len(card_paths),
          "background_photos": len(backgrounds), **asdict(settings)}, indent=2), encoding="utf-8")
     yaml_path = write_dataset_yaml(args.out_dir)

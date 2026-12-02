@@ -91,6 +91,59 @@ def test_placed_cards_respect_overlap_limit():
     assert quads and max(gen.covered_fractions(quads)) <= 0.2
 
 
+@pytest.mark.parametrize("layout", ["scatter", *gen.OVERLAP_LAYOUTS])
+def test_every_layout_keeps_cards_in_frame_and_under_overlap_limit(layout):
+    import random
+    settings = replace(SMALL, max_covered_fraction=0.55)
+    for seed in range(5):
+        quads = gen.place_cards(480, 640, 12, settings, random.Random(seed), layout)
+        assert quads and max(gen.covered_fractions(quads)) <= 0.55
+        for quad in quads:
+            assert (quad >= 0).all() and (quad[:, 0] <= 480).all() and (quad[:, 1] <= 640).all()
+
+
+def test_overlap_layouts_overlap_more_than_scatter():
+    import random
+    settings = replace(SMALL, max_covered_fraction=0.55)
+
+    def mean_cover(layout: str) -> float:
+        covers = [f for seed in range(20)
+                  for f in gen.covered_fractions(gen.place_cards(640, 640, 10, settings,
+                                                                 random.Random(seed), layout))]
+        return float(np.mean(covers))
+
+    assert mean_cover("cluster") > mean_cover("scatter")
+
+
+def test_occluders_respect_overlap_limit():
+    import random
+    settings = replace(SMALL, max_covered_fraction=0.4, occluder_probability=1.0)
+    found = 0
+    for seed in range(10):
+        rng = random.Random(seed)
+        quads = gen.place_cards(640, 640, 8, settings, rng, "cluster")
+        occluders = gen.place_occluders(quads, settings, rng)
+        found += len(occluders)
+        shapes = [*quads, *(o["poly"] for o in occluders)]
+        assert max(gen.covered_fractions(shapes)[:len(quads)]) <= 0.4
+    assert found, "occluder_probability=1 should place some occluders"
+
+
+def test_scene_record_lists_layout_and_occluders(card_paths):
+    settings = replace(SMALL, empty_scene_probability=0.0, occluder_probability=1.0,
+                       overlap_layout_probability=1.0)
+    image, record = gen.render_scene(2, 9, card_paths, [], settings)
+    assert record["layout"] in gen.OVERLAP_LAYOUTS
+    assert all(o["kind"] in gen.OCCLUDER_KINDS for o in record["occluders"])
+    assert gen.draw_labels(image, record).shape == image.shape
+
+
+def test_dataset_yaml_lists_all_three_splits(tmp_path):
+    text = gen.write_dataset_yaml(tmp_path).read_text(encoding="utf-8")
+    for split in ("train", "val", "test"):
+        assert f"{split}: {split}/images" in text
+
+
 def test_covered_fractions():
     square = lambda x, y: np.array([[x, y], [x + 100, y], [x + 100, y + 100], [x, y + 100]], np.float32)
     first, second = gen.covered_fractions([square(0, 0), square(70, 0)])

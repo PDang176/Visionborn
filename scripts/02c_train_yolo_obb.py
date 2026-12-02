@@ -1,8 +1,8 @@
 """Train an Ultralytics YOLO26 OBB card detector on the synthetic dataset from 02b_generate_detector_scenes.py.
 
-    python scripts/02c_train_yolo_obb.py                                  # yolo26n-obb, 10 epochs, imgsz 640, batch 16
+    python scripts/02c_train_yolo_obb.py                                  # yolo26n-obb, 30 epochs (early stop), imgsz 640, batch 16
+    python scripts/02c_train_yolo_obb.py --base-model models/best.pt --epochs 20   # fine-tune an existing detector
     python scripts/02c_train_yolo_obb.py --base-model yolo26s-obb.pt --epochs 20
-    python scripts/02c_train_yolo_obb.py --no-keep-run                    # delete the run folder afterwards
     python scripts/02c_train_yolo_obb.py --resume results/detector_runs/lorcana_yolo26/weights/last.pt
 
 The best weights are copied to models/best.pt (paths.yaml models.yolo_obb_weights), the weights
@@ -10,8 +10,7 @@ YOLOOBBDetector (src/detection/yolo_obb.py) loads, so the sandbox and benchmark 
 model straight away. The full Ultralytics run folder (last.pt, best.pt, plots, logs) is kept in
 results/detector_runs/<name>/ (a repeated --name gets a numbered suffix: lorcana_yolo262, ...),
 which an interrupted run needs for --resume. The pretrained checkpoint (yolo26n-obb.pt) is
-downloaded once into results/detector_runs/ and reused by later runs. --no-keep-run trains in a
-temporary folder instead and deletes the run folder afterwards (the cached checkpoint stays).
+downloaded once into results/detector_runs/ and reused by later runs.
 
 Starts from Ultralytics' pretrained YOLO26 OBB weights. Augmentations that make no sense here
 are off: mosaic / mixup, since every scene is already a composite of up to 20 overlapping cards,
@@ -26,7 +25,6 @@ import argparse
 import os
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 # Make `src` importable when run as a script from any directory
@@ -71,21 +69,20 @@ def main() -> None:
                         default=cfg.resolve_path(train_cfg["dataset_dir"]) / "lorcana_obb.yaml")
     parser.add_argument("--base-model", default=train_cfg["base_model"],
                         help="yolo26n-obb.pt, yolo26s-obb.pt, yolo26m-obb.pt, ... or a local checkpoint")
-    parser.add_argument("--epochs", type=int, default=10, help="Fine-tuning passes over the train scenes")
+    parser.add_argument("--epochs", type=int, default=30, help="Most passes over the train scenes")
+    parser.add_argument("--patience", type=int, default=8,
+                        help="Stop early after this many epochs without a better val score (0 = never)")
     parser.add_argument("--imgsz", type=int, default=int(cfg.benchmark["detectors"]["yolo_obb"]["imgsz"]),
                         help="Training size; defaults to the size the detector runs at (benchmark.yaml)")
     parser.add_argument("--batch", type=int, default=16, help="-1 = CUDA auto-batch")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--device", default=str(cfg.benchmark["runtime"]["device"]),
                         help="auto, cuda, mps or cpu")
-    parser.add_argument("--keep-run", action=argparse.BooleanOptionalAction, default=True,
-                        help="Keep the full Ultralytics run folder (last.pt, plots, logs) in runs_dir "
-                             "(default); --no-keep-run deletes it after copying best.pt")
     parser.add_argument("--name", default="lorcana_yolo26", help="Run folder name in runs_dir")
     parser.add_argument("--resume", type=Path, help="last.pt of an interrupted run")
     args = parser.parse_args()
-    if args.epochs <= 0 or args.imgsz <= 0 or args.workers < 0:
-        parser.error("--epochs and --imgsz must be positive, --workers >= 0")
+    if args.epochs <= 0 or args.imgsz <= 0 or args.workers < 0 or args.patience < 0:
+        parser.error("--epochs and --imgsz must be positive, --workers and --patience >= 0")
     if args.resume and not args.resume.is_file():
         parser.error(f"No checkpoint at {args.resume}")
     if not args.resume and not args.data.is_file():
@@ -99,33 +96,30 @@ def main() -> None:
     resume = args.resume.resolve() if args.resume else None
     data = args.data.resolve()
     runs_dir.mkdir(parents=True, exist_ok=True)
+    base_model = None if resume else resolve_base_model(args.base_model, cfg.root_dir, runs_dir)
     cwd = Path.cwd()
-    with tempfile.TemporaryDirectory(prefix="visionborn_yolo_") as tmp:
-        scratch = Path(tmp)
-        base_model = None if resume else resolve_base_model(args.base_model, cfg.root_dir, runs_dir)
-        # Ultralytics drops helper files in the working directory (e.g. the AMP-check model on
-        # CUDA), so train from inside runs_dir rather than the project root
-        os.chdir(runs_dir)
-        try:
-            if resume:
-                print(f"Resuming {resume} on device={device}")
-                results = YOLO(str(resume)).train(resume=True, device=device)
-            else:
-                print(f"Training {Path(base_model).name} on device={device} | data={data}")
-                results = YOLO(base_model).train(
-                    data=str(data), epochs=args.epochs, imgsz=args.imgsz, batch=args.batch,
-                    workers=args.workers, device=device,
-                    project=str(runs_dir if args.keep_run else scratch / "runs"), name=args.name,
-                    plots=args.keep_run,
-                    # Every scene already holds up to 20 overlapping cards, and a mirrored card isn't real
-                    mosaic=0.0, mixup=0.0, fliplr=0.0, flipud=0.0,
-                    degrees=15.0, scale=0.25, hsv_v=0.25,
-                )
-            save_best(Path(results.save_dir), weights_path)
-            if args.keep_run or resume:
-                print(f"Run folder kept -> {results.save_dir}")
-        finally:
-            os.chdir(cwd)
+    # Ultralytics drops helper files in the working directory (e.g. the AMP-check model on
+    # CUDA), so train from inside runs_dir rather than the project root
+    os.chdir(runs_dir)
+    try:
+        if resume:
+            print(f"Resuming {resume} on device={device}")
+            results = YOLO(str(resume)).train(resume=True, device=device)
+        else:
+            print(f"Training {Path(base_model).name} on device={device} | data={data}")
+            results = YOLO(base_model).train(
+                data=str(data), epochs=args.epochs, patience=args.patience or args.epochs,
+                imgsz=args.imgsz, batch=args.batch,
+                workers=args.workers, device=device,
+                project=str(runs_dir), name=args.name,
+                # Every scene already holds up to 20 overlapping cards, and a mirrored card isn't real
+                mosaic=0.0, mixup=0.0, fliplr=0.0, flipud=0.0,
+                degrees=15.0, scale=0.25, hsv_v=0.25,
+            )
+        save_best(Path(results.save_dir), weights_path)
+        print(f"Run folder -> {results.save_dir}")
+    finally:
+        os.chdir(cwd)
 
 
 if __name__ == "__main__":

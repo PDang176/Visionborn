@@ -29,6 +29,14 @@ SAMPLE_CARDS = [
 ]
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--model", default=None,
+        help="YOLO-OBB weights for tests/test_yolo_detector.py: a path (models/best_continue.pt) "
+             "or a name in models/ (best_continue.pt, best_continue). Default: paths.yaml's "
+             "models.yolo_obb_weights (models/best.pt)")
+
+
 def _box_px(box: list[float]) -> tuple[int, int, int, int]:
     """camera.yaml's normalized [x_min, y_min, x_max, y_max] -> pixel corners on the card."""
     x0, y0, x1, y1 = box
