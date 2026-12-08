@@ -1,8 +1,8 @@
 """Generate a synthetic YOLO-OBB dataset of Lorcana cards on tabletops, for scripts/02c_train_yolo_obb.py.
 
-    python scripts/02b_generate_detector_scenes.py                       # 10000 scenes: 7000 train / 1500 val / 1500 test
-    python scripts/02b_generate_detector_scenes.py --total 20000 --split 0.8 0.1 0.1
-    python scripts/02b_generate_detector_scenes.py --total 100 --preview 10   # quick look
+    python scripts/02b_generate_detector_scenes.py                       # generate.yaml: 7000 train / 1500 val / 1500 test
+    python scripts/02b_generate_detector_scenes.py --train-count 16000 --val-count 2000 --test-count 2000
+    python scripts/02b_generate_detector_scenes.py --train-count 70 --val-count 15 --test-count 15 --preview 10   # quick look
 
 Every scene pastes reference scans (paths.yaml database.reference_images_dir) onto a table at
 known corners, so labels are exact and nothing is annotated by hand:
@@ -24,9 +24,14 @@ known corners, so labels are exact and nothing is annotated by hand:
      Occluders: some scenes (--occluder-probability) also get hands, dice or lore tokens lying
      over cards, inside the same coverage limit.
   4. Camera: most scenes get one shared tilt (perspective + rotation), as a webcam over a table.
-  5. Degradation: uneven lighting, white balance, low resolution, blur, noise and JPEG.
+  5. Degradation (corruption.yaml): cast shadow, uneven lighting, white balance, low
+     resolution, blur, noise and JPEG.
 
-Output (paths.yaml detector_training.dataset_dir), --split 70/15/15 of --total by default:
+Settings: configs/generate.yaml detector_scenes (scenes per split, split seeds, file format,
+scene size and composition) and configs/corruption.yaml (covering, sleeves, glare, shadow,
+lighting and camera damage, shared with 03c). Command-line flags override some for one run.
+
+Output (paths.yaml detector_training.dataset_dir):
     train/images/train_00000.jpg   train/labels/train_00000.txt   # class x1 y1 ... x4 y4, in [0, 1]
     val/images/...                 val/labels/...                 # 02c picks best.pt on this
     test/images/...                test/labels/...                # held out: tests/test_yolo_detector.py scores on it
@@ -36,8 +41,9 @@ Output (paths.yaml detector_training.dataset_dir), --split 70/15/15 of --total b
 
 Label corners are [TL, TR, BR, BL] of the card as printed, and always the whole card, even where
 other cards or objects hide part of it: the detector learns a partly covered card's full outline,
-which the perspective warp needs. Every scene is seeded from
-(split seed, index), so scenes render in parallel and any one can be reproduced alone.
+which the perspective warp needs. Every scene is seeded from (split seed, index), with the
+split seeds in generate.yaml detector_scenes.split_seeds, so scenes render in parallel and any
+one can be reproduced alone.
 """
 from __future__ import annotations
 
@@ -49,10 +55,10 @@ import random
 import shutil
 import sys
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -62,13 +68,13 @@ from tqdm import tqdm
 # Make `src` importable when run as a script from any directory
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.utils.config import load_project_config
+from src.utils.config import CONFIG_DIR, load_project_config, load_yaml
+from src.utils.corruptions import SLEEVE_COLORS, CorruptionSettings, Corruptor, DegradeProfile
 
 CLASS_NAMES = ["card"]
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 NOMINAL_SCAN_HEIGHT = 2048  # LorcanaJSON scans are 1468x2048; only picks the JPEG decode scale
-SPLIT_SEEDS = {"train": 101, "val": 202, "test": 303}
-SPLITS = tuple(SPLIT_SEEDS)
+SPLITS = ("train", "val", "test")
 CANVAS_ASPECTS = ((1, 1), (16, 9), (9, 16))  # square, landscape webcam, portrait phone
 MIN_PHOTO_SIDE = 300  # smaller "photos" are icons or thumbnails, not usable backgrounds
 
@@ -87,6 +93,13 @@ class SceneSettings:
     camera_view_probability: float = 0.60  # shared tilted-camera projection
     empty_scene_probability: float = 0.05  # card-free scenes, to learn what is not a card
     photo_background_probability: float = 0.5  # real photo as is; the rest are synthetic
+    glare_opacity: Tuple[float, float] = (0.25, 0.65)
+    card_contrast: Tuple[float, float] = (0.82, 1.18)
+    card_brightness: Tuple[float, float] = (-22.0, 22.0)
+    sleeve_scale: Tuple[float, float] = (1.025, 1.05)
+    sleeve_opacity: Tuple[float, float] = (0.6, 1.0)
+    # Whole-scene lighting / camera damage (CorruptionSettings.scene_profile from corruption.yaml)
+    degrade: DegradeProfile = DegradeProfile()
 
     def validate(self) -> None:
         if self.imgsz < 64 or self.max_cards < 1:
@@ -142,20 +155,13 @@ def create_rounded_card_rgba(bgr: np.ndarray, corner_radius_ratio: float = 0.042
     return rgba
 
 
-def apply_card_lighting_and_glare(card_rgba: np.ndarray, glare_probability: float,
+def apply_card_lighting_and_glare(card_rgba: np.ndarray, settings: SceneSettings,
                                   rng: random.Random) -> np.ndarray:
     """Brightness / contrast shift, plus an optional soft sleeve or foil glare streak."""
-    out = card_rgba.copy()
-    bgr = out[:, :, :3].astype(np.float32) * rng.uniform(0.82, 1.18) + rng.uniform(-22.0, 22.0)
-    if rng.random() < glare_probability:
-        h, w = bgr.shape[:2]
-        glare = np.zeros((h, w), np.float32)
-        p1 = (rng.randint(-w // 2, w), rng.randint(-h // 2, h))
-        p2 = (rng.randint(0, int(w * 1.5)), rng.randint(0, int(h * 1.5)))
-        cv2.line(glare, p1, p2, 1.0, thickness=rng.randint(max(3, w // 6), max(6, w // 2)))
-        glare = cv2.GaussianBlur(glare, (0, 0), sigmaX=max(2, w // 10))
-        bgr = bgr + (255.0 - bgr) * (glare[:, :, None] * rng.uniform(0.25, 0.65))
-    out[:, :, :3] = np.clip(bgr, 0, 255).astype(np.uint8)
+    corrupt = Corruptor(rng)
+    out = corrupt.brightness_contrast(card_rgba, settings.card_contrast, settings.card_brightness)
+    if rng.random() < settings.glare_probability:
+        out = corrupt.glare(out, opacity=settings.glare_opacity)
     return out
 
 
@@ -534,7 +540,9 @@ def project_quads(quads: List[np.ndarray], width: int, height: int,
 # Rendering
 # ==============================================================================
 def composite_card(canvas: np.ndarray, card_rgba: np.ndarray, quad: np.ndarray,
-                   rng: random.Random, sleeved: bool) -> None:
+                   rng: random.Random, sleeved: bool,
+                   sleeve_scale: Tuple[float, float] = (1.025, 1.05),
+                   sleeve_opacity: Tuple[float, float] = (0.6, 1.0)) -> None:
     """Warp a BGRA card onto `canvas` at exactly `quad`, with a soft drop shadow and sleeve rim.
 
     Only the region around the card is processed. The label is `quad` itself: shadow and
@@ -568,49 +576,22 @@ def composite_card(canvas: np.ndarray, card_rgba: np.ndarray, quad: np.ndarray,
     if sleeved:
         # Coloured-back sleeves show a thin rim of colour around the card
         center = local.mean(axis=0)
-        rim = np.round((local - center) * rng.uniform(1.025, 1.05) + center).astype(np.int32)
+        rim = np.round((local - center) * rng.uniform(*sleeve_scale) + center).astype(np.int32)
         rim_mask = np.zeros(out.shape[:2], np.float32)
         cv2.fillConvexPoly(rim_mask, rim, 1.0, cv2.LINE_AA)
-        color = np.array(rng.choice([(30, 30, 30), (40, 40, 160), (150, 60, 30), (40, 120, 40),
-                                     (200, 200, 200), (120, 40, 120), (20, 140, 200)]), np.float32)
-        rim_mask *= rng.uniform(0.6, 1.0)
+        color = np.array(rng.choice(SLEEVE_COLORS), np.float32)
+        rim_mask *= rng.uniform(*sleeve_opacity)
         out = out * (1 - rim_mask[..., None]) + color * rim_mask[..., None]
 
     out = warped + out * (1.0 - warped_alpha[..., None])
     roi[:] = np.clip(out, 0, 255).astype(np.uint8)
 
 
-def degrade_full_scene(scene: np.ndarray, rng: random.Random) -> np.ndarray:
-    """Uneven lighting, white balance, low resolution, blur, sensor noise and JPEG artefacts."""
-    h, w = scene.shape[:2]
-    x = np.linspace(-1, 1, w, dtype=np.float32)[None, :, None]
-    y = np.linspace(-1, 1, h, dtype=np.float32)[:, None, None]
-    light = rng.uniform(0.65, 1.25) + x * rng.uniform(-0.2, 0.2) + y * rng.uniform(-0.2, 0.2)
-    balance = np.array([rng.uniform(0.9, 1.1) for _ in range(3)], np.float32)
-    out = np.clip(scene.astype(np.float32) * light * balance, 0, 255).astype(np.uint8)
-
-    if rng.random() < 0.35:  # a lower-resolution camera
-        f = rng.uniform(0.45, 0.80)
-        small = cv2.resize(out, (max(1, round(w * f)), max(1, round(h * f))), interpolation=cv2.INTER_AREA)
-        out = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
-    if rng.random() < 0.4:
-        out = cv2.GaussianBlur(out, (0, 0), rng.uniform(0.3, 1.2) * max(w, h) / 640)
-    if rng.random() < 0.15:  # motion blur
-        k = rng.choice((3, 5, 7))
-        kernel = np.zeros((k, k), np.float32)
-        if rng.random() < 0.5:
-            kernel[k // 2, :] = 1.0 / k
-        else:
-            kernel[:, k // 2] = 1.0 / k
-        out = cv2.filter2D(out, -1, kernel)
-
-    noise = np.random.default_rng(rng.randrange(2**32)).normal(0, rng.uniform(2.0, 9.0), out.shape)
-    out = np.clip(out.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-    if rng.random() < 0.6:
-        ok, enc = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), rng.randint(65, 95)])
-        if ok:
-            out = cv2.imdecode(enc, cv2.IMREAD_COLOR)
-    return out
+def degrade_full_scene(scene: np.ndarray, rng: random.Random,
+                       profile: Optional[DegradeProfile] = None) -> np.ndarray:
+    """Cast shadow, uneven lighting, white balance, low resolution, blur, sensor noise and JPEG
+    artefacts (corruption.yaml, via SceneSettings.degrade)."""
+    return Corruptor(rng).random_degrade(scene, profile)
 
 
 # ==============================================================================
@@ -643,9 +624,9 @@ def render_scene(index: int, seed: int, card_paths: Sequence[Path], backgrounds:
     for quad, path in zip(quads, rng.sample(list(card_paths), k=len(quads))):
         on_screen_h = max(np.linalg.norm(quad[3] - quad[0]), np.linalg.norm(quad[2] - quad[1]))
         card = create_rounded_card_rgba(load_card(Path(path), on_screen_h), settings.corner_radius_ratio)
-        card = apply_card_lighting_and_glare(card, settings.glare_probability, rng)
+        card = apply_card_lighting_and_glare(card, settings, rng)
         sleeved = rng.random() < settings.sleeve_probability
-        composite_card(canvas, card, quad, rng, sleeved)
+        composite_card(canvas, card, quad, rng, sleeved, settings.sleeve_scale, settings.sleeve_opacity)
         cards.append({"scan": Path(path).as_posix(), "sleeved": sleeved,
                       "quad": np.round(quad, 3).tolist()})
 
@@ -656,7 +637,7 @@ def render_scene(index: int, seed: int, card_paths: Sequence[Path], backgrounds:
               "tilted": tilted, "cards": cards,
               "occluders": [{"kind": o["kind"], "poly": np.round(o["poly"], 1).tolist()}
                             for o in occluders]}
-    return degrade_full_scene(canvas, rng), record
+    return degrade_full_scene(canvas, rng, settings.degrade), record
 
 
 def scene_labels(record: Dict[str, Any]) -> str:
@@ -690,25 +671,25 @@ def _init_worker(card_paths: List[Path], backgrounds: List[Path], settings: Scen
     _WORKER.update(card_paths=card_paths, backgrounds=backgrounds, settings=settings)
 
 
-def _render_to_disk(job: Tuple[str, int, int, Path, int]) -> Dict[str, Any]:
-    split, index, seed, out_dir, preview = job
+def _render_to_disk(job: Tuple[str, int, int, Path, int, str, int]) -> Dict[str, Any]:
+    split, index, seed, out_dir, preview, fmt, quality = job
     image, record = render_scene(index, seed, _WORKER["card_paths"], _WORKER["backgrounds"],
                                  _WORKER["settings"])
     stem = f"{split}_{index:05d}"
-    if not cv2.imwrite(str(out_dir / split / "images" / f"{stem}.jpg"), image,
-                       [cv2.IMWRITE_JPEG_QUALITY, 95]):
-        raise OSError(f"Could not write {stem}.jpg")
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), quality] if fmt == "jpg" else []
+    if not cv2.imwrite(str(out_dir / split / "images" / f"{stem}.{fmt}"), image, params):
+        raise OSError(f"Could not write {stem}.{fmt}")
     (out_dir / split / "labels" / f"{stem}.txt").write_text(scene_labels(record), encoding="utf-8")
     if index < preview:
         cv2.imwrite(str(out_dir / "preview" / f"{stem}.jpg"), draw_labels(image, record))
     return {"scene": stem, "seed": seed, **record}
 
 
-def build_split(pool: ProcessPoolExecutor, split: str, count: int, out_dir: Path, preview: int) -> None:
+def build_split(pool: ProcessPoolExecutor, split: str, count: int, seed: int, out_dir: Path,
+                preview: int, fmt: str, quality: int) -> None:
     for sub in ("images", "labels"):
         (out_dir / split / sub).mkdir(parents=True, exist_ok=True)
-    seed = SPLIT_SEEDS[split]
-    jobs = [(split, i, seed, out_dir, preview) for i in range(count)]
+    jobs = [(split, i, seed, out_dir, preview, fmt, quality) for i in range(count)]
     with (out_dir / f"{split}_scenes.jsonl").open("w", encoding="utf-8") as manifest:
         # map keeps scene order, so the manifest lines up with the file names
         for record in tqdm(pool.map(_render_to_disk, jobs, chunksize=8), total=count,
@@ -730,51 +711,66 @@ def write_dataset_yaml(out_dir: Path) -> Path:
 def main() -> None:
     cfg = load_project_config()
     train_cfg = cfg.paths["detector_training"]
-    d = SceneSettings()
+    gen = load_yaml(CONFIG_DIR / "generate.yaml")["detector_scenes"]
+    try:
+        corruption = CorruptionSettings.load()
+    except (TypeError, ValueError) as exc:
+        sys.exit(f"configs/corruption.yaml: {exc}")
+    profile = corruption.profile
+    d = {**gen, "max_covered_fraction": profile.max_covered_fraction,  # flag defaults
+         "occluder_probability": profile.occluder_probability,
+         "glare_probability": profile.glare_probability,
+         "sleeve_probability": corruption.sleeve_probability}
 
     parser = argparse.ArgumentParser(description="Generate a synthetic YOLO-OBB dataset of Lorcana cards.")
     parser.add_argument("--images-dir", type=Path, default=cfg.path("database", "reference_images_dir"))
     parser.add_argument("--backgrounds-dir", type=Path, default=cfg.resolve_path(train_cfg["backgrounds_dir"]))
     parser.add_argument("--out-dir", type=Path, default=cfg.resolve_path(train_cfg["dataset_dir"]))
-    parser.add_argument("--total", type=int, default=10000, help="Scenes across all three splits")
-    parser.add_argument("--split", type=float, nargs=3, default=(0.70, 0.15, 0.15),
-                        metavar=("TRAIN", "VAL", "TEST"), help="Split shares (normalized to sum to 1)")
-    parser.add_argument("--imgsz", type=int, default=d.imgsz, help="Long side of each scene")
-    parser.add_argument("--max-cards", type=int, default=d.max_cards)
-    parser.add_argument("--max-covered", type=float, default=d.max_covered_fraction,
+    for split in SPLITS:
+        parser.add_argument(f"--{split}-count", type=int, default=int(gen[f"{split}_count"]),
+                            help=f"{split} scenes (default: generate.yaml detector_scenes.{split}_count)")
+    parser.add_argument("--format", choices=("jpg", "png"), default=str(gen["format"]))
+    parser.add_argument("--quality", type=int, default=int(gen["quality"]),
+                        help="JPEG quality of the saved scenes (default: generate.yaml)")
+    parser.add_argument("--imgsz", type=int, default=int(d["imgsz"]), help="Long side of each scene")
+    parser.add_argument("--max-cards", type=int, default=int(d["max_cards"]))
+    parser.add_argument("--max-covered", type=float, default=float(d["max_covered_fraction"]),
                         help="Largest fraction of a card other cards and objects may cover")
-    parser.add_argument("--overlap-layout-probability", type=float, default=d.overlap_layout_probability,
+    parser.add_argument("--overlap-layout-probability", type=float, default=float(d["overlap_layout_probability"]),
                         help="Share of scenes laid out as stacks / rows / fans instead of a scatter")
-    parser.add_argument("--occluder-probability", type=float, default=d.occluder_probability,
+    parser.add_argument("--occluder-probability", type=float, default=float(d["occluder_probability"]),
                         help="Share of scenes with hands, dice or tokens over cards")
-    parser.add_argument("--glare-probability", type=float, default=d.glare_probability)
-    parser.add_argument("--sleeve-probability", type=float, default=d.sleeve_probability)
-    parser.add_argument("--camera-view-probability", type=float, default=d.camera_view_probability)
-    parser.add_argument("--empty-scene-probability", type=float, default=d.empty_scene_probability)
+    parser.add_argument("--glare-probability", type=float, default=float(d["glare_probability"]))
+    parser.add_argument("--sleeve-probability", type=float, default=float(d["sleeve_probability"]))
+    parser.add_argument("--camera-view-probability", type=float, default=float(d["camera_view_probability"]))
+    parser.add_argument("--empty-scene-probability", type=float, default=float(d["empty_scene_probability"]))
     parser.add_argument("--photo-background-probability", type=float,
-                        default=d.photo_background_probability,
+                        default=float(d["photo_background_probability"]),
                         help="Share of scenes on a real background photo; the rest are synthetic")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument("--preview", type=int, default=12, help="Save the first N train scenes with labels drawn")
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing dataset in --out-dir")
     args = parser.parse_args()
-    if any(share < 0 for share in args.split) or sum(args.split) <= 0:
-        parser.error("--split shares must be >= 0 and not all 0")
-    shares = [share / sum(args.split) for share in args.split]
-    val_count, test_count = round(args.total * shares[1]), round(args.total * shares[2])
-    counts = dict(zip(SPLITS, (args.total - val_count - test_count, val_count, test_count)))
+    counts = {split: getattr(args, f"{split}_count") for split in SPLITS}
+    seeds = {split: int(gen["split_seeds"][split]) for split in SPLITS}
+    if len(set(seeds.values())) < len(seeds):
+        sys.exit(f"generate.yaml detector_scenes.split_seeds must differ per split, got {seeds}")
     if min(counts.values()) <= 0:
-        parser.error(f"--total {args.total} with --split {args.split} leaves an empty split: {counts}")
+        parser.error(f"Every split needs at least one scene, got {counts}")
 
     settings = SceneSettings(
         imgsz=args.imgsz, max_cards=args.max_cards, max_covered_fraction=args.max_covered,
         overlap_layout_probability=args.overlap_layout_probability,
         occluder_probability=args.occluder_probability,
-        card_aspect=float(cfg.camera["rectification"]["card_aspect_ratio"]),
+        card_aspect=float(gen["card_aspect"]),
+        corner_radius_ratio=float(gen["corner_radius_ratio"]),
         glare_probability=args.glare_probability, sleeve_probability=args.sleeve_probability,
         camera_view_probability=args.camera_view_probability,
         empty_scene_probability=args.empty_scene_probability,
-        photo_background_probability=args.photo_background_probability)
+        photo_background_probability=args.photo_background_probability,
+        glare_opacity=profile.glare_opacity, card_contrast=corruption.card_contrast,
+        card_brightness=corruption.card_brightness, sleeve_scale=corruption.sleeve_scale,
+        sleeve_opacity=corruption.sleeve_opacity, degrade=corruption.scene_profile())
     try:
         settings.validate()
     except ValueError as exc:
@@ -813,12 +809,9 @@ def main() -> None:
     with ProcessPoolExecutor(args.workers, initializer=_init_worker,
                              initargs=(card_paths, backgrounds, settings)) as pool:
         for split, n in counts.items():
-            build_split(pool, split, n, args.out_dir, args.preview if split == "train" else 0)
+            build_split(pool, split, n, seeds[split], args.out_dir,
+                        args.preview if split == "train" else 0, args.format, args.quality)
 
-    (args.out_dir / "settings.json").write_text(json.dumps(
-        {**{f"{split}_count": n for split, n in counts.items()}, "split_seeds": SPLIT_SEEDS,
-         "images_dir": str(args.images_dir), "card_scans": len(card_paths),
-         "background_photos": len(backgrounds), **asdict(settings)}, indent=2), encoding="utf-8")
     yaml_path = write_dataset_yaml(args.out_dir)
     print(f"Dataset ready -> {yaml_path}\nTrain with: python scripts/02c_train_yolo_obb.py")
 

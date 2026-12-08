@@ -188,7 +188,6 @@ data/detector/yolo_obb_dataset/
 ├── val/images/...                 val/labels/...
 ├── lorcana_obb.yaml               # Ultralytics dataset config
 ├── train_scenes.jsonl, val_scenes.jsonl   # per scene: scans used, corners, background, tilt
-├── settings.json                  # the exact settings and seeds
 └── preview/                       # first N train scenes with labels drawn
 ```
 

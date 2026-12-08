@@ -47,9 +47,7 @@ eggs/
 /data/*
 !/data/allCards.json
 !/data/photos
-!/data/detector/
-/data/detector/*
-!/data/detector/backgrounds/
+!/data/backgrounds/
 
 # Model weights. The RapidOCR .onnx models stay tracked; trained weights do not.
 /models/*

@@ -27,10 +27,14 @@ models:
 
 # YOLO26 OBB detector training on synthetic Lorcana scenes (scripts/02b & 02c)
 detector_training:
-  backgrounds_dir: "data/detector/backgrounds"     # card-free table / playmat photos (optional)
-  dataset_dir: "data/detector/yolo_obb_dataset"   # train/, val/, lorcana_obb.yaml
+  backgrounds_dir: "data/backgrounds"              # card-free table / playmat photos (optional)
+  dataset_dir: "data/generated_images/yolo_obb_dataset"   # train/, val/, test/, lorcana_obb.yaml
   runs_dir: "results/detector_runs"               # 02c run folders + cached pretrained checkpoint
   base_model: "yolo26n-obb.pt"                    # pretrained start point; downloaded once into runs_dir
+
+# Corrupted single-card crops for testing identifiers alone (scripts/03c_generate_corrupted_cards.py)
+identification_testing:
+  corrupted_cards_dir: "data/generated_images/corrupted_cards"   # <index>.jpg + labels.csv
 
 # Evaluation datasets & output logs
 evaluation:

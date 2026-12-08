@@ -5,7 +5,10 @@ Visionborn/
 ├── configs/                  # YAML run parameters (loaded by src/utils/config.py)
 │   ├── paths.yaml            # DB, images, indices, model weights & results paths
 │   ├── camera.yaml           # Rectification size, OCR regions & USB / iPhone 16 capture settings
-│   └── benchmark.yaml        # Runtime, detector & identifier hyperparameters + corruption sweeps
+│   ├── benchmark.yaml        # Runtime, detector & identifier hyperparameters + corruption sweeps
+│   ├── corruption.yaml       # Corruptions shared by 02b scenes & 03c crops (covering, sleeves, glare, lighting, camera)
+│   ├── generate.yaml         # Synthetic dataset sizes, seeds & scene composition (02b scenes, 03c crops)
+│   └── train.yaml            # 02c YOLO-OBB training: epochs, patience, batch, workers & augmentation
 │
 ├── data/                     # Datasets & lookup artifacts (git-ignored except allCards.json)
 │   ├── allCards.json         # Raw LorcanaJSON card catalog (source for DB, tracked)
@@ -25,9 +28,10 @@ Visionborn/
 │   │   ├── radio.faiss       # L2-normalized 2304-d RADIO embeddings (exact inner product)
 │   │   ├── radio.ids.npy     # Card id for each row of radio.faiss
 │   │   └── radio.meta.json   # Model, input size & embedding dim the index was built with
-│   ├── detector/             # YOLO-OBB detector training data (02b / 02c)
-│   │   ├── backgrounds/      # Optional card-free table / playmat photos
-│   │   └── yolo_obb_dataset/ # train/ & val/ (images + OBB labels), lorcana_obb.yaml, preview/
+│   ├── backgrounds/          # Optional card-free table / playmat photos for 02b's scenes
+│   ├── generated_images/     # Synthetic datasets
+│   │   ├── yolo_obb_dataset/ # 02b: train/, val/ & test/ (images + OBB labels), lorcana_obb.yaml, preview/
+│   │   └── corrupted_cards/  # 03c: corrupted card crops + labels.csv, for identifier tests
 │   └── eval_captures/        # Ground-truth tabletop video feeds (empty so far)
 │       ├── usb_webcam_1080p/ # Recordings + ground-truth JSONs
 │       └── iphone_16/        # Recordings + ground-truth JSONs
@@ -47,6 +51,7 @@ Visionborn/
 │   ├── 02c_train_yolo_obb.py # Train YOLO26 OBB on that dataset -> models/best.pt
 │   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips (commented out, pending rework)
 │   ├── 03b_live_sandbox.py   # Live camera / still-image debugger for detectors & identifiers
+│   ├── 03c_generate_corrupted_cards.py  # Corrupted card crops for identifier-only tests
 │   ├── 04_run_benchmark.py   # Execute 2x4 pipeline permutations
 │   └── 05_generate_plots.py  # Export accuracy/latency & sweep charts
 │

@@ -1,0 +1,40 @@
+# Image corruptions, shared by both synthetic datasets (src/utils/corruptions.py):
+#   scripts/02b_generate_detector_scenes.py   whole tabletop scenes, for the detector
+#   scripts/03c_generate_corrupted_cards.py   single rectified card crops, for the identifiers
+# Ranges are [low, high], drawn uniformly. A probability of 0 turns a corruption off.
+
+# Covering: other cards, hands, dice, tokens
+max_covered_fraction: 0.55   # most of a card that may be hidden (03c draws each cover from [0, this])
+occluder_probability: 0.3    # 02b: scenes with hands / dice / tokens over cards; 03c: crops partly covered
+
+# On the card
+card_contrast: [0.82, 1.18]  # each card's own brightness / contrast (print, sleeve, angle to the light)
+card_brightness: [-22, 22]
+sleeve_probability: 0.40     # cards in a coloured sleeve, seen as a rim of colour around the card
+sleeve_scale: [1.025, 1.05]  # sleeve outline / card outline
+sleeve_opacity: [0.6, 1.0]   # how solid the sleeve's colour looks
+glare_probability: 0.45      # cards with a sleeve / foil glare streak
+glare_opacity: [0.25, 0.65]  # how far the streak's core is pushed toward white
+shadow_probability: 0.25     # a soft cast shadow (hand, phone, head) across the image
+shadow_strength: [0.2, 0.5]  # light removed at the shadow's core
+
+# Detector error, 03c only: a crop is the detector's output, a 02b scene is its input
+crop_jitter: 0.02            # largest corner misplacement, as a fraction of card width / height
+tilt_probability: 0.3        # crops with a tilt the rectification did not remove
+tilt_degrees: [5.0, 30.0]
+
+# Lighting (always applied)
+lighting_gain: [0.65, 1.25]
+lighting_slope: 0.2          # max gain change from centre to each edge
+white_balance: 0.1           # max per-channel gain change
+
+# Camera
+low_resolution_probability: 0.35
+low_resolution_scale: [0.45, 0.80]
+blur_probability: 0.4
+blur_sigma: [0.3, 1.2]       # per 640 px of the image's long side
+motion_blur_probability: 0.15
+motion_blur_lengths: [3, 5, 7]   # px, one picked at random
+noise_sigma: [2.0, 9.0]      # always applied
+jpeg_probability: 0.6
+jpeg_quality: [65, 95]

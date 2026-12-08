@@ -1,0 +1,32 @@
+# Synthetic dataset generation settings
+
+# scripts/02b_generate_detector_scenes.py: YOLO-OBB training scenes
+detector_scenes:
+  train_count: 7000    # 02c trains on these
+  val_count: 1500      # 02c picks best.pt on these
+  test_count: 1500     # held out: tests/test_yolo_detector.py scores on these
+  # Scene i of a split is seeded from (split seed, i), so any scene can be reproduced alone.
+  # Each split needs its own seed, or val / test would repeat the first train scenes.
+  split_seeds:
+    train: 101
+    val: 202
+    test: 303
+  format: jpg          # jpg or png
+  quality: 95          # JPEG quality of the saved files
+  # Scene composition (corruptions and covering: configs/corruption.yaml detector_scenes)
+  imgsz: 1024                        # long side of each scene; the short side follows a random aspect
+  max_cards: 20                      # each scene has 1 to this many cards
+  card_aspect: 0.7159                # card width / height (63 mm / 88 mm)
+  corner_radius_ratio: 0.042         # of card width: Lorcana's die-cut corner
+  overlap_layout_probability: 0.5    # game-like rows / stacks / fanned hands instead of a scatter
+  camera_view_probability: 0.6       # shared tilted-camera projection
+  empty_scene_probability: 0.05      # card-free scenes, to learn what is not a card
+  photo_background_probability: 0.5  # a background photo as is; the rest are synthetic
+
+# scripts/03c_generate_corrupted_cards.py (corruptions: configs/corruption.yaml)
+corrupted_cards:
+  count: 2000          # crops to generate; cards are drawn with replacement
+  seed: 404            # picks the cards and seeds every crop
+  format: jpg          # jpg or png
+  quality: 95          # JPEG quality of the saved files
+  table_color: [10, 90]  # per-channel range of the table around each card (seen past crop_jitter)

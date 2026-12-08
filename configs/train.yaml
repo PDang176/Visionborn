@@ -1,0 +1,21 @@
+# Model training settings
+
+# scripts/02c_train_yolo_obb.py: YOLO26 OBB card detector. Command-line flags override these
+# for one run; the training size is benchmark.yaml detectors.yolo_obb.imgsz, the size the
+# detector runs at.
+yolo_obb:
+  epochs: 30           # most passes over the train scenes
+  patience: 8          # stop early after this many epochs without a better val score (0 = never)
+  batch: 16            # -1 = CUDA auto-batch
+  workers: 4           # data-loading workers
+  name: lorcana_yolo26 # run folder in paths.yaml detector_training.runs_dir
+  # Ultralytics augmentation, passed straight to train(). Mosaic / mixup are off because every
+  # scene already holds up to 20 overlapping cards; flips are off because a mirrored card isn't real.
+  augment:
+    mosaic: 0.0
+    mixup: 0.0
+    fliplr: 0.0
+    flipud: 0.0
+    degrees: 15.0      # random rotation, +/- degrees
+    scale: 0.25        # random zoom, +/- fraction
+    hsv_v: 0.25        # random brightness, +/- fraction

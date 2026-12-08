@@ -153,7 +153,7 @@ class SplitResult:
 
 @pytest.fixture(scope="module")
 def result(weights: Path) -> SplitResult:
-    images = sorted((TEST_DIR / "images").glob("*.jpg"))
+    images = sorted(p for p in (TEST_DIR / "images").iterdir() if p.suffix in (".jpg", ".png"))
     if not images:
         pytest.skip(f"No test split in {TEST_DIR} (generate with scripts/02b_generate_detector_scenes.py)")
 
