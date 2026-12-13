@@ -54,8 +54,10 @@ eggs/
 !/models/*.onnx
 !/models/*.pt
 
-# Benchmark outputs (scripts/04_run_benchmark.py, scripts/05_generate_plots.py)
-/results/
+# Benchmark outputs (scripts/04_run_benchmark.py, scripts/05_generate_plots.py).
+# Figures, summary tables and OCR crops are tracked; bulky raw outputs are not.
+/results/detector_runs/
+/results/raw_logs/
 
 # ==============================================================================
 # 3. SYSTEM NOISE & DEV TOOL LOGS
