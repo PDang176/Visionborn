@@ -113,16 +113,15 @@ Visionborn/
 │   ├── detector_runs/        # YOLO-OBB training runs from 02c + cached pretrained checkpoint
 │   └── test_ocr_crops/       # name_crops.png montage saved by test_ocr_crops.py
 │
+├── markdown/                 # Project docs (README.md stays in the root)
+│   ├── BREAKDOWN.md          # Per-pipeline walkthrough, artifacts & measured speed/accuracy
+│   ├── FOLDER_STRUCTURE.md   # This file
+│   ├── PROMPT_BENCHMARK.md   # Steps for a full benchmark run + doc refresh
+│   └── SUMMARY.md            # Key results of the latest benchmark run
+│
 ├── .gitignore                # Excludes .venv, caches, *.db, data/ (but allCards.json & backgrounds/),
 │                             # models/ (but *.onnx & *.pt), bulky results
-├── BREAKDOWN.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
-├── FOLDER_STRUCTURE.md       # This file
-├── FULL_PROJECT.md           # Every tracked non-Markdown text file in one document (generated from `git ls-files`)
-├── PROJECT_DIAGRAM.png       # First architecture diagram (out of date)
-├── PROJECT_DIAGRAM_2.png     # Current architecture diagram
-├── PROMPT_BENCHMARK.md       # Steps for a full benchmark run + doc refresh
-├── SUMMARY.md                # Key results of the latest benchmark run
-├── PLAN.md                   # Personal planning notes (git-ignored)
+├── PROJECT_DIAGRAM.png       # Architecture diagram
 ├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev group,
 │                             # uv CUDA torch index (Windows), pytest & ruff config
 ├── uv.lock                   # Exact versions for every platform (commit it; `uv sync` installs from it)

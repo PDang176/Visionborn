@@ -68,6 +68,9 @@ eggs/
 # Personal planning notes
 PLAN.md
 
+# Generated full-source dump (markdown/FULL_PROJECT.md)
+FULL_PROJECT.md
+
 # Editor and personal tool settings
 .idea/
 .vscode/
