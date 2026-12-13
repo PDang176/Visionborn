@@ -117,7 +117,7 @@ Visionborn/
 │                             # models/ (but *.onnx & *.pt), bulky results
 ├── BREAKDOWN.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
 ├── FOLDER_STRUCTURE.md       # This file
-├── FULL_PROJECT.md           # Every tracked text file in one document (generated from `git ls-files`)
+├── FULL_PROJECT.md           # Every tracked non-Markdown text file in one document (generated from `git ls-files`)
 ├── PROJECT_DIAGRAM.png       # First architecture diagram (out of date)
 ├── PROJECT_DIAGRAM_2.png     # Current architecture diagram
 ├── PROMPT_BENCHMARK.md       # Steps for a full benchmark run + doc refresh

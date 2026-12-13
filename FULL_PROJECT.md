@@ -6,11 +6,7 @@
 Directory structure:
 └── pdang176-visionborn/
     ├── .gitignore
-    ├── BREAKDOWN.md
-    ├── FOLDER_STRUCTURE.md
-    ├── PROMPT_BENCHMARK.md
     ├── pyproject.toml
-    ├── README.md
     ├── configs/
     │   ├── benchmark.yaml
     │   ├── camera.yaml
@@ -20,16 +16,32 @@ Directory structure:
     │   └── train.yaml
     ├── results/
     │   └── summary_tables/
-    │       └── 20261208_160447/
-    │           ├── corruptions.csv
-    │           ├── detectors.csv
-    │           ├── identifiers.csv
-    │           ├── latency.csv
-    │           ├── pipelines.csv
-    │           ├── run.json
-    │           ├── startup.csv
-    │           ├── sweeps.csv
-    │           └── sweeps_top1.csv
+    │       ├── 20261208_160447/
+    │       │   ├── corruptions.csv
+    │       │   ├── detectors.csv
+    │       │   ├── identifiers.csv
+    │       │   ├── latency.csv
+    │       │   ├── pipelines.csv
+    │       │   ├── run.json
+    │       │   ├── startup.csv
+    │       │   ├── sweeps.csv
+    │       │   └── sweeps_top1.csv
+    │       ├── 20261212_223630/
+    │       │   ├── corruptions.csv
+    │       │   ├── detectors.csv
+    │       │   ├── exhaustive.csv
+    │       │   ├── identifiers.csv
+    │       │   ├── latency.csv
+    │       │   ├── pipelines.csv
+    │       │   ├── run.json
+    │       │   ├── startup.csv
+    │       │   ├── sweeps.csv
+    │       │   ├── sweeps_top1.csv
+    │       │   └── sweeps_top5.csv
+    │       └── startup_20261213_021713/
+    │           ├── startup_cold.csv
+    │           ├── startup_cold.json
+    │           └── startup_cold_summary.csv
     ├── scripts/
     │   ├── 01_ingest_catalog.py
     │   ├── 02a_build_indices.py
@@ -172,1229 +184,6 @@ PLAN.md
 Desktop.ini
 ```
 
-### `BREAKDOWN.md`
-
-````markdown
-<!-- markdownlint-configure-file { "MD024": { "siblings_only": true }, "MD033": { "allowed_elements": ["a"] } } -->
-
-# Visionborn pipeline breakdown
-
-This document covers how each card-recognition pipeline runs, which files it creates and uses, how its output is scored, and how the pipelines compare on speed and accuracy on this machine.
-
-**Measured on:** AMD Ryzen (Zen 3), 12 threads, NVIDIA RTX 3060 Ti (8 GB). Python 3.14, OpenCV 5.0, FAISS 1.16, torch `2.15.0+cu132` (CUDA 13.2). §2–§7.4 were measured by hand on 2026-11-17; the model sizes (§2.6) on 2026-12-08; the test counts (§2.7) on 2026-12-12; the full benchmark run (§7.5–7.6) on 2026-12-12/13 and the cold-startup run (§7.7) on 2026-12-13. Where a later section quotes a newer figure, the full run's is the one to trust.
-
-- `dinov3` and `radio` run on the **GPU** (CUDA, FP16). `dinov3_cpu` and `radio_cpu` are the same identifiers forced onto the CPU (FP32), for a side-by-side comparison (§6.4). All four were measured back to back in one session with nothing else running.
-- Everything else (`classical`, `phash`, `sift`, `orb`, `ocr`, FAISS search) is **CPU-only by design**: OpenCV is not a CUDA build, FAISS is `faiss-cpu`, and RapidOCR uses CPU onnxruntime. Only the PyTorch models can use a GPU.
-
-**Measured with:** 150 reference cards (every ~22nd non-location card). Each card was shrunk to a given height and then rectified back to 360×503, which simulates a card that many pixels tall in a 1080p frame. A synthetic 1080p table of 5 cards was also run through the detector. These images are clean: no glare, blur, sleeves or perspective tilt. Real webcam footage will score lower; measuring that is the job of `04a_run_benchmark.py` and its corruption sweeps (§7.5). Its latest full run (2026-12-12) is in §7.6, compared with the earlier smoke run; cold startup and RAM (`04b_measure_startup.py`) are in §7.7.
-
-## Contents
-
-- [1. Overview](#sec-1)
-- [2. Files: what exists and what it does](#sec-2)
-  - [2.1 Scripts (`scripts/`), run in order](#sec-2-1)
-  - [2.2 Library code (`src/`)](#sec-2-2)
-  - [2.3 Configs (`configs/`)](#sec-2-3)
-  - [2.4 Catalog data (not in git)](#sec-2-4)
-  - [2.5 Models (`models/`)](#sec-2-5)
-  - [2.6 Model sizes](#sec-2-6)
-  - [2.7 Tests (`tests/`)](#sec-2-7)
-- [3. Lookup indices (`data/indices/`)](#sec-3)
-  - [3.1 What an index is and why each identifier needs one](#sec-3-1)
-  - [3.2 `phash_table.npz`: perceptual-hash table](#sec-3-2)
-  - [3.3 `sift.pkl` / `orb.pkl`: per-card keypoints and descriptors](#sec-3-3)
-  - [3.4 `sift.faiss` / `orb.faiss` + `.ids.npy`: global descriptor index (shortlist)](#sec-3-4)
-  - [3.5 `dinov3.faiss` / `radio.faiss` + `.ids.npy` + `.meta.json`: embedding indices](#sec-3-5)
-  - [3.6 Alignment and staleness checks](#sec-3-6)
-- [4. Setup pipeline](#sec-4)
-  - [`01_ingest_catalog.py`: catalog → database + images](#sec-4-01-ingest-catalog)
-  - [`02a_build_indices.py`: reference images → lookup indices](#sec-4-02a-build-indices)
-  - [`02b_generate_detector_scenes.py` / `02c_train_yolo_obb.py`: scans → detector](#sec-4-02b-generate-detector-scenes)
-  - [`03c_generate_corrupted_cards.py`: scans → corrupted crops](#sec-4-03c-generate-corrupted-cards)
-- [5. Stage 1: detectors](#sec-5)
-  - [`classical`: contour detector (`src/detection/classical.py`)](#sec-5-classical)
-  - [`yolo_obb`: learned oriented-box detector (`src/detection/yolo_obb.py`)](#sec-5-yolo-obb)
-- [6. Stage 2: identifiers, and how each is scored](#sec-6)
-  - [6.1 `ocr`: read the name (`src/identification/ocr.py`)](#sec-6-1)
-  - [6.2 `phash`: whole-card perceptual hash (`src/identification/phash.py`)](#sec-6-2)
-  - [6.3 `sift` / `orb`: local keypoints + geometric verification (`src/identification/features.py`)](#sec-6-3)
-  - [6.4 `dinov3` / `radio`: foundation-model embeddings (`src/identification/foundation.py`)](#sec-6-4)
-- [7. Comparison](#sec-7)
-  - [7.1 How the comparison is scored](#sec-7-1)
-  - [7.2 Accuracy](#sec-7-2)
-  - [7.3 Latency and cost](#sec-7-3)
-  - [7.4 Summary of trade-offs](#sec-7-4)
-  - [7.5 Benchmark (`04a_run_benchmark.py` on `src/evaluation/`)](#sec-7-5)
-  - [7.6 Results: full run vs. smoke run](#sec-7-6)
-  - [7.7 Cold startup and RAM (`04b_measure_startup.py`)](#sec-7-7)
-- [8. Live use (`03b_live_sandbox.py`)](#sec-8)
-  - [8.1 Comparing identifiers live (the default)](#sec-8-1)
-- [9. Not done yet](#sec-9)
-
----
-
-<a id="sec-1"></a>
-
-## 1. Overview
-
-```text
-camera frame (1920x1080)
-  -> Stage 1: detector        finds each card, warps it upright to 360x503     (src/detection/)
-  -> Stage 2: identifier      rectified crop -> ranked catalog card ids          (src/identification/)
-  -> CardDatabase             id -> simple_name, image_path                      (src/utils/db.py)
-```
-
-Every detector returns `DetectedCard`s (`src/detection/base.py`) and every identifier returns an `IdentificationResult` (`src/identification/base.py`), so any detector can be paired with any identifier. A full pipeline is therefore **detector + identifier**, for example `classical + orb`.
-
-| Stage | Option | Status | Time per card (median) |
-| --- | --- | --- | --- |
-| Detector | `classical` | Done | ~8 ms per frame (14 ms on the 1,024-px benchmark scenes) |
-| Detector | `yolo_obb` (GPU) | Done | ~55 ms per frame (full benchmark run, not tuned) |
-| Identifier | `phash` | Done | ~1 ms |
-| Identifier | `dinov3` (GPU) | Done | ~12 ms |
-| Identifier | `radio` (GPU) | Done | ~12 ms |
-| Identifier | `orb` | Done | ~30 ms |
-| Identifier | `dinov3_cpu` | Done (baseline) | ~40 ms |
-| Identifier | `sift` | Done | ~80–105 ms |
-| Identifier | `ocr` | Done | ~110 ms |
-| Identifier | `radio_cpu` | Done (baseline) | ~380 ms |
-| Identifier | `orb_exhaustive` | Done (baseline) | ~8 s |
-| Identifier | `sift_exhaustive` | Done (baseline) | ~14–20 s |
-
-At 30 fps, each frame has a **33 ms budget**. The detector, pHash and, on the GPU, about two DINOv3 or RADIO cards fit within it. Anything more is too slow to run every frame, so `03b_live_sandbox.py` identifies in a background process and reuses the latest labels between passes (§8).
-
----
-
-<a id="sec-2"></a>
-
-## 2. Files: what exists and what it does
-
-<a id="sec-2-1"></a>
-
-### 2.1 Scripts (`scripts/`), run in order
-
-| File | What it does | Creates |
-| --- | --- | --- |
-| `01_ingest_catalog.py` | Reads the card catalog JSON, downloads every card image and writes the SQLite catalog | `data/lorcana_cards.db`, `data/images/<set>/*.jpg` |
-| `02a_build_indices.py` | Turns every reference image into the lookup index each identifier searches (`--index phash/sift/orb/dinov3/radio/all`). Prints which device each model embeds on and frees GPU memory between DINOv3 and RADIO | everything in `data/indices/` (§3) |
-| `02b_generate_detector_scenes.py` | Synthetic tabletop scenes with exact oriented-box labels: reference scans on photo or synthetic tables, game-like layouts, sleeves, glare, hands / dice over cards, camera tilt and the corruptions in `corruption.yaml` (§5) | `data/generated_images/yolo_obb_dataset/` (train / val / test, `*_scenes.jsonl`) |
-| `02c_train_yolo_obb.py` | Fine-tunes YOLO26n-OBB on those scenes (`train.yaml`) and copies the best weights to `models/best.pt` | `models/best.pt`, `results/detector_runs/` |
-| `03a_capture_video.py` | Records evaluation footage with ground truth. **Empty**, to be rewritten | planned: `data/eval_captures/` |
-| `03b_live_sandbox.py` | Live (webcam) or still-image debugger: `--mode detector / identifier / full`. Defaults to the `yolo_obb` detector and every live-usable identifier side by side (§8.1); `--detector` / `--identifier` pick one | nothing (on-screen only) |
-| `03c_generate_corrupted_cards.py` | Corrupted single-card crops (sleeve, misplaced corners, blur, glare, covering…) for scoring identifiers without a detector | `data/generated_images/corrupted_cards/` (`<index>.jpg`, `labels.csv`) |
-| `04a_run_benchmark.py` | Benchmarks every identifier on the 03c crops (plain and at every corruption sweep level) and every detector + identifier pair on the 02b test scenes. Compares startup, detect, identify and end-to-end latency, accuracy and GPU memory. Saves each run as it finishes; `--resume` carries on after an interruption (§7.5) | `results/raw_logs/<run>/`, `results/summary_tables/<run>/` |
-| `04b_measure_startup.py` | Cold startup and RAM of every model, each loaded in its own fresh Python process with nothing paid ahead, repeated in shuffled order. Times interpreter, imports, GPU setup, catalog, model load and first call; records RAM (`psutil`) and GPU memory. Compares each GPU model with its `*_cpu` twin, including how many cards until the GPU pays off (§7.7) | `results/raw_logs/<run>/startup/`, `results/summary_tables/<run>/startup_cold*.csv` |
-| `05_generate_plots.py` | 14 charts from a benchmark run (`04a`) and the newest `04b` run: accuracy (Top-1 and Top-5), latency, sweeps, corruption effects, shortlist, pipelines, start-up and memory (§7.5) | `results/figures/<run>/` |
-
-<a id="sec-2-2"></a>
-
-### 2.2 Library code (`src/`)
-
-| File | What it does |
-| --- | --- |
-| `__init__.py` | Sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before anything imports torch (§6.4), and calls `_openmp.ensure_single_libomp()` |
-| `_openmp.py` | macOS only: links faiss-cpu's bundled `libomp.dylib` to torch's, so both load in one process without the "OMP: Error #15" abort. Windows and Linux are untouched |
-| `detection/base.py` | `BaseDetector` interface and the `DetectedCard(rectified_crop, quad_points, confidence, metadata, visible_mask)` output; `order_corners` and `warp_card`, the corner ordering and perspective warp both detectors share |
-| `detection/classical.py` | `ClassicalDetector`: CLAHE + Canny + contour filtering + perspective warp (§5) |
-| `detection/yolo_obb.py` | `YOLOOBBDetector`: YOLO26 OBB on `models/best.pt`, then `warp_card` and occlusion masking (§5) |
-| `detection/occlusion.py` | `mask_overlapping_cards`: works out which of two overlapping cards is on top and blacks the top card out of the lower card's crop (sets `visible_mask`). Both detectors call it when `benchmark.yaml detectors.mask_overlaps` is on |
-| `identification/base.py` | `BaseIdentifier` interface and the `IdentificationResult(predicted_ids, scores, metadata)` output; `top1_id` and `top1_score` helpers |
-| `identification/ocr.py` | `OCRIdentifier`: reads the name banner with RapidOCR and fuzzy-matches it against card names |
-| `identification/phash.py` | `PHashIdentifier`: 64-bit perceptual hash plus Hamming-distance search |
-| `identification/features.py` | `FeatureIdentifier(algorithm="sift"/"orb", search="shortlist"/"exhaustive")`: keypoints, FAISS shortlist, RANSAC verification. Also holds `create_detector` and `build_global_index`, which `02a_build_indices.py` reuses so queries and the index always match |
-| `identification/foundation.py` | `FoundationIdentifier(model_name="dinov3"/"radio", device=None/"cpu"/…)`: ViT embedding plus exact cosine search. Gets its device and FP16 setting from `utils/device.py`; `device=` overrides `benchmark.yaml` (the sandbox's `*_cpu` identifiers pass `"cpu"`). Also holds `build_embedding_index` and `meta_path`, which `02a_build_indices.py` reuses |
-| `utils/config.py` | Loads the three YAML configs; `ProjectConfig.path()` / `resolve_path()` resolve paths against the repo root |
-| `utils/db.py` | `CardDatabase`: loads the whole SQLite catalog into memory, read-only. Provides `get_by_id`, `get_by_name`, `all_records`, `resolve_image_path` |
-| `utils/device.py` | Where every PyTorch module runs (§6.4): `get_device` (CUDA → Apple MPS → CPU), `supports_fp16` / `autocast` (FP16 on CUDA only), `sync_device` (wait for the GPU before reading a timer), `clear_memory` (free GPU cache between models), `get_hardware_info` (host and GPU specs for logs, including CPU cores and total RAM via `psutil`), `mps_fallback_enabled` |
-| `utils/corruptions.py` | `Corruptor`: every camera / table corruption as its own seeded method, `random_degrade` for the synthetic datasets (`corruption.yaml`) and `apply_sweep` for the benchmark's sweep levels (`benchmark.yaml corruption_sweeps`) |
-| `utils/timer.py` | `StageTimer`: named-stage latency samples, syncing the given GPUs before and after each stage; `latency_stats` (median, p95, fps) |
-| `evaluation/metrics.py` | Top-k by id and by name, `confident`-flag calibration, Top-1 per 03c corruption (raw and adjusted for the crop's other corruptions), polygon IoU and detection matching, detector precision / recall, peak GPU memory (§7.5) |
-| `evaluation/harness.py` | Loads the 03c crops and 02b scenes, applies sweeps (lazily, on load), runs identifiers or detector + identifier pairs with warm-up and timing, measures each model's startup (`load_ms`, `first_call_ms`), and logs raw rows to `results/raw_logs/` (§7.5). Also holds `build_detector` / `build_identifier`, shared with `03b`, and `build_timed` |
-
-The `utils/` and `evaluation/` modules are libraries only. Running one directly (`python src/utils/timer.py` or `python -m src.utils.timer`) exits at once with an error that says to import it instead. `test_evaluation.py` checks this.
-
-<a id="sec-2-3"></a>
-
-### 2.3 Configs (`configs/`)
-
-| File | Holds |
-| --- | --- |
-| `paths.yaml` | Database, image, index and model paths, plus the index file names |
-| `benchmark.yaml` | Runtime device (`auto`) / FP16, detector settings and every identifier's thresholds (§6), plus corruption sweep levels |
-| `camera.yaml` | Rectified size (360×503, aspect 0.7159), OCR crop boxes and camera profiles (`usb_webcam_1080p`, `iphone_16`) |
-| `corruption.yaml` | Corruptions and their strengths shared by `02b` scenes and `03c` crops: covering, sleeves, glare, shadow, lighting, camera damage |
-| `generate.yaml` | Synthetic dataset sizes, seeds and scene composition for `02b` and `03c` |
-| `train.yaml` | `02c` training: epochs, patience, batch, workers, augmentation |
-
-<a id="sec-2-4"></a>
-
-### 2.4 Catalog data (not in git)
-
-| File | Made by | Size | Used by |
-| --- | --- | --- | --- |
-| `data/allCards.json` | downloaded by hand (tracked in git) | 9 MB | `01` (input) and tests (card types) |
-| `data/lorcana_cards.db` | `01` | 0.5 MB | everything: `cards(id, simple_name, image_path)` |
-| `data/images/<set>/<number>_<sha1>.jpg` | `01` | 948 MB | `02a`, `02b`, `03c`, tests |
-| `data/generated_images/yolo_obb_dataset/` | `02b` | 7,000 / 1,500 / 1,500 scenes | `02c` (train, val), `test_yolo_detector.py` and the harness (test) |
-| `data/generated_images/corrupted_cards/` | `03c` | 2,000 crops | the harness (identifier-only runs) |
-
-The lookup indices built from these are in §3.
-
-<a id="sec-2-5"></a>
-
-### 2.5 Models (`models/`)
-
-| Path | What | Used by |
-| --- | --- | --- |
-| `det.onnx`, `cls.onnx`, `rec.onnx` | RapidOCR text detection, angle classification and recognition (16 MB total) | `ocr` |
-| `dinov3/` | DINOv3 ViT-S/16 (86 MB), fine-tuned for MTG/Pokémon card retrieval with augmentations (blur, perspective, color). 224×224 input, 384-d CLS embedding | `dinov3` |
-| `radio/` | NVIDIA RADIOv2.5-B (393 MB) plus its own model code (`hf_model.py` etc.). General-purpose, not card-tuned | `radio` |
-| `best.pt` | Lorcana YOLO26n OBB weights from `scripts/02c_train_yolo_obb.py` (30 epochs on 7,000 scenes; tracked in git) | `yolo_obb` |
-
-`best_continue.pt`, `best_mac.pt` and `best_windows.pt` are other checkpoints of the same YOLO26n-OBB model (5.7 MB each). Nothing loads them by default.
-
-<a id="sec-2-6"></a>
-
-### 2.6 Model sizes
-
-**How these were measured** (2026-12-08, this machine, CUDA GPU): parameter counts and storage precision come straight from the weight files. Memory was measured with each model built in its own fresh process, after torch, faiss and transformers were imported and the CUDA context was created, so those shared costs are left out.
-
-- **RAM** is the process's resident memory after building the model and running one inference, minus the memory before.
-- **GPU resident** is what PyTorch holds once the model is loaded.
-- **GPU peak** is the most it allocated during one inference at batch size 1.
-- Units: file sizes are MB; memory is MiB, as the OS and PyTorch report it.
-
-**Learned models:**
-
-| Model | Used by | Architecture | Parameters | Stored as | Weights file | Input | Output | GPU resident / peak |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| YOLO26n-OBB (`best.pt`) | `yolo_obb` | Ultralytics nano oriented-box detector | **2.65 M** | FP32 | 5.7 MB | whole frame, letterboxed to 640 | oriented boxes + confidence | 4.7 / 41 MiB |
-| DINOv3 ViT-S/16 (`dinov3/`) | `dinov3`, `dinov3_cpu` | ViT-Small: 12 layers, 384 wide, 6 heads, patch 16; card-tuned | **21.6 M** | FP32 | 86 MB | 224×224 crop | 384-d CLS embedding | 83 / 94 MiB |
-| RADIOv2.5-B (`radio/`) | `radio`, `radio_cpu` | ViT-Base, patch 16, distilled from several teacher models; general-purpose | **98.2 M** | FP32 | 393 MB | 320×448 crop | 2304-d summary embedding | 375 / 396 MiB |
-| RapidOCR text detector (`det.onnx`) | `ocr` | ONNX, onnxruntime on the CPU | not counted* | | 4.8 MB | title-banner crop | text boxes | CPU only |
-| RapidOCR angle classifier (`cls.onnx`) | `ocr` | ONNX | not counted* | | 0.6 MB | each text box | 0° / 180° | CPU only |
-| RapidOCR recognizer (`rec.onnx`) | `ocr` | ONNX | not counted* | | 10.9 MB | each text box | characters | CPU only |
-
-\*Counting ONNX parameters needs the `onnx` package, which isn't installed.
-
-Weights are stored and kept in FP32. On CUDA the forward pass runs under FP16 autocast (§6.4), so activations are FP16 but the weights in GPU memory are not halved: GPU resident ≈ file size. RADIO has 4.5× DINOv3's parameters and 3× its input pixels, yet runs at about the same speed on the GPU (~12–13 ms, §7.3). At batch size 1, both are limited by per-call overhead, not arithmetic. On the CPU the gap shows: ~37 ms for DINOv3 against ~300 ms for RADIO.
-
-**Everything each identifier and detector loads:**
-
-| Name | Loads | On disk | RAM added | GPU resident / peak |
-| --- | --- | --- | --- | --- |
-| `classical` | nothing (OpenCV only) | 0 | 19 MiB | – |
-| `yolo_obb` | `best.pt` | 5.7 MB | 1,019 MiB† | 4.7 / 41 MiB |
-| `phash` | `phash_table.npz` | 0.04 MB | 5 MiB | – |
-| `ocr` | 3 ONNX models + card names from SQLite | 16 MB | 91 MiB | – |
-| `orb` | `orb.pkl` + `orb.faiss` + `orb.ids.npy` | 175 MB | 287 MiB | – |
-| `sift` | `sift.pkl` + `sift.faiss` + `sift.ids.npy` | 501 MB | 1,132 MiB | – |
-| `dinov3` | weights + `dinov3.faiss` (3,365 × 384) | 92 MB | 442 MiB† | 83 / 94 MiB |
-| `dinov3_cpu` | same | 92 MB | 124 MiB | – |
-| `radio` | weights + `radio.faiss` (3,365 × 2304) | 424 MB | 634 MiB† | 375 / 396 MiB |
-| `radio_cpu` | same | 424 MB | 533 MiB | – |
-
-†Includes libraries the model loads the first time it is built. For `yolo_obb` that is Ultralytics and its modules, most of the 1 GiB. For the GPU identifiers it is the host side of cuBLAS / cuDNN, about 300 MiB more than the same model on the CPU. In a process that already loaded them, the next model adds less.
-
-**What this means:**
-
-- **Smallest:** `phash` (40 KB, ~1 ms) and `classical` (no files) cost almost nothing to load.
-- **Largest in RAM:** `sift`, which holds 1.7 M 128-dimensional descriptors twice: per card for the RANSAC check (`sift.pkl`) and in the FAISS shortlist (`sift.faiss`). That is more RAM than any neural model here, and its index is the biggest thing on disk.
-- **GPU memory is not a limit:** the full live set on the GPU (`yolo_obb` + `dinov3` + `radio`) holds under 0.5 GiB resident and peaks under 0.55 GiB, plus the CUDA context. On the Mac's unified memory this comes out of system RAM, so `sift` and `radio` are the two worth watching there.
-- **Per-run figures:** `04a_run_benchmark.py` logs peak GPU memory for every run (`peak_gpu_mb` in `identifiers.csv` and `pipelines.csv`, §7.5). The smoke run and the full run both matched the peaks above (DINOv3 94 MiB, RADIO 396 MiB).
-
-<a id="sec-2-7"></a>
-
-### 2.7 Tests (`tests/`)
-
-`pytest` runs **296 passed, 1 skipped** on this machine (2026-12-12, ~3.3 min, most of it `test_yolo_detector.py`). `test_yolo_detector.py::test_recall` failed (recall 0.930) until NMS IoU went from 0.45 to 0.70 (§5). The skip is `test_real_mps_round_trip`, which needs an Apple Silicon GPU; on a Mac, `test_real_cuda_round_trip` is skipped instead.
-
-| File | Checks |
-| --- | --- |
-| `conftest.py` | Not a test. Imports `src` first so the MPS fallback is set before torch loads. Shared fixtures: `mock_paths` (a `paths.yaml` redirected into a temp folder), `sample_card_crop` / `sample_gray_crop` (synthetic 360×503 cards with the name and collector number inside the OCR boxes) and `temp_db` (a 3-card catalog with the real schema and images) |
-| `test_db.py` | Catalog loads deterministically and read-only; records are complete and immutable; lookups work; every image exists |
-| `test_device.py` | CUDA → MPS → CPU priority, explicit requests and their errors, the MPS fallback and its warning, FP16 only on CUDA, `sync_device` / `clear_memory` call the right backend, `get_hardware_info` for CUDA, MPS and CPU. Backends are faked so every branch runs on any machine, plus a real round trip on whichever GPU exists; host specs (CPU cores, RAM) |
-| `test_indices.py` | Every real index lines up 1-to-1 with the SQLite ids and matches the current config; every loader fails cleanly on a missing, stale or misaligned file (§3.6); `FoundationIdentifier(device="cpu")` forces CPU + FP32, overrides the config, and asking for a missing GPU raises |
-| `test_ocr_crops.py` | OCR reads an exact reference crop; the title box lines up in every set and for locations (writes `results/test_ocr_crops/name_crops.png`); ≥90% Top-1 at 503 and 300 px |
-| `test_homography.py` | `order_corners` handles every corner permutation and near-45° cards; `warp_card` keeps an upright card, undoes perspective skew, turns sideways cards portrait and rejects a degenerate quad |
-| `test_classical.py` | `classical` on synthetic frames (light cards on a dark table, no data needed): one card at 0°, 20° and −35° is found with IoU > 0.9 and warped to 360×503; several cards come back largest first; a sideways card comes out portrait; nothing for a `None` / empty frame, a blank table, a square, a speck below `min_contour_area_ratio` or a near-full-frame box; `detect_width` still returns full-resolution quads and bbox; `edge_detection` returns every `STEP_NAMES` image; overlapping cards go through occlusion masking |
-| `test_occlusion.py` | Occlusion masking (§5) on synthetic stacked cards: `stacking_pairs` finds the top card in either input order and ignores separate cards, a 2 px overlap and fewer than two quads; `edge_visibility` scores the top card's edge higher and is `None` when an outline never enters the other quad; `crop_homography` maps the quad onto the crop corners; `mask_overlapping_cards` blacks out the lower card's hidden corner (`visible_fraction`, `visible_mask`, `occluded_by`) and leaves the top card untouched |
-| `test_corruptions.py` | Every corruption keeps shape and dtype and changes the image; seeds reproduce; occlusion covers the exact ratio |
-| `test_synthetic.py` | `02b` scenes: exact OBB labels, rounded corners, card-free scenes, overlap limits, reproducible scenes |
-| `test_yolo_detector.py` | `yolo_obb` on the held-out 1,500 test scenes: precision ≥ 0.97, recall ≥ 0.95, mean IoU ≥ 0.88, ≤ 5% of empty scenes with detections. Skips without weights; `--model` picks other weights |
-| `test_evaluation.py` | `StageTimer`, the metrics and the harness's rows on stand-in models (no data needed); startup times for identifiers and detectors; one model load serving several sources; skipping saved runs; util / evaluation modules refusing to run on their own; per-corruption Top-1 separating co-occurring corruptions; `04b`'s model lists matching the harness; `exhaustive.csv` comparing on the same crops; bootstrap error bars (fixed seed, wider when resampling whole scenes); shortlist recall and where misses happen; `logistic_fit` recovers known coefficients, stays finite under perfect separation and gives the log-odds intercept-only; `mean_ci` / `ratio_ci` bracket the estimate, reproduce, widen with clusters and are NaN on empty or zero-denominator input; `peak_memory_mb` is `None` off the GPU (a CUDA check runs when one exists) |
-| `test_ocr_text.py` | `ocr`'s text handling without loading RapidOCR (`_read` stubbed, tiny fixed catalog): `_clean_name` on 12 inputs (cost / stat digits, accents, curly apostrophes, punctuation, empty); `_distance` charges `PREFIX_PENALTY` for a subtitle-less read and still prefers a complete name; `identify` is confident on an exact read or one-edit misread, not on a tie ("mickey mouse") or a far read, returns nothing for an unreadable banner, and caps at the catalog size; locations use their own name box |
-| `test_phash.py` | On the real index: each of 12 reference scans (non-location, spread over the catalog) finds its own hash at distance 0 and is Top-1 by name and confident; scores and `confident` follow the Hamming distances; exactly `top_k` results; a 180 px or grayscale crop gives the same card; repeat calls agree; random noise isn't confident |
-| `test_features.py` | SIFT and ORB (shortlist) on the real indices: the same 12 scans come back Top-1 by name and confident; inliers, ratio-test matches, votes and scores line up with the predictions; `top_k` caps them; a 300 px crop gives the same card; a blank crop returns nothing; ORB exhaustive search agrees with the shortlist (one card, ~8 s) |
-| `test_foundation.py` | DINOv3 and RADIO on the real weights and indices, on `benchmark.yaml`'s device: the 12 scans are Top-1 by name, match themselves at cosine ≥ 0.98 and are confident; scores are the cosine similarities and `confident` follows `min_similarity`; a 180 px crop gives the same card; embeddings are unit length and fit the index; batched and single embeddings agree (cosine ≥ 0.999); GPU and CPU agree (cosine ≥ 0.99, same Top-1) |
-
-`conftest.py` also provides `real_db`, `reference_samples` (the 12 scans, resized as `02a` does) and `check_result`, the `IdentificationResult` contract all three share: plain-int unique catalog ids, at most `top_k`, finite float scores ranked best first, and a bool `confident` that is false when nothing matched. Each file skips when its index or weights aren't built.
-
----
-
-<a id="sec-3"></a>
-
-## 3. Lookup indices (`data/indices/`)
-
-<a id="sec-3-1"></a>
-
-### 3.1 What an index is and why each identifier needs one
-
-An identifier answers "which of the 3,365 catalog cards is this crop?". Comparing the crop against 3,365 full images at query time would be far too slow, so `02a_build_indices.py` does the expensive part once, offline: it turns every reference image into the compact **representation** that identifier compares, and stores them all in an **index** built for fast search.
-
-Each identifier compares a different representation, so each needs its own index:
-
-| Identifier | Compares | Index | Search |
-| --- | --- | --- | --- |
-| `phash` | one 64-bit fingerprint per card | `phash_table.npz` | brute force, all cards (~1 ms) |
-| `sift` / `orb` | up to ~500 local keypoints per card | `<algo>.pkl` (+ `<algo>.faiss` + `<algo>.ids.npy` for the shortlist) | approximate shortlist, then exact geometric check |
-| `dinov3` / `radio` | one embedding vector per card | `<model>.faiss` + `.ids.npy` + `.meta.json` | exact cosine search, all cards (<1 ms) |
-| `ocr` | the card's name text | none: names come straight from the SQLite catalog | edit distance over 2,652 names |
-
-| File | Size | Rows | Build time |
-| --- | --- | --- | --- |
-| `phash_table.npz` | 41 KB | 3,365 cards | ~10 s |
-| `sift.pkl` | 263 MB | 3,365 cards | ~1.5 min (with `sift.faiss`) |
-| `sift.faiss` + `sift.ids.npy` | 231 MB + 7 MB | 1,683,210 descriptors | (part of `--index sift`) |
-| `orb.pkl` | 101 MB | 3,365 cards | ~1 min (with `orb.faiss`) |
-| `orb.faiss` + `orb.ids.npy` | 67 MB + 7 MB | ~1.68 M descriptors | (part of `--index orb`) |
-| `dinov3.faiss` + `.ids.npy` + `.meta.json` | 5.2 MB | 3,365 × 384-d | **~9 s on GPU** (~2 min on CPU) |
-| `radio.faiss` + `.ids.npy` + `.meta.json` | 31 MB | 3,365 × 2304-d | **~21 s on GPU** (~19 min on CPU) |
-
-DINOv3/RADIO build times are estimated from the measured throughput of a batch of 16 crops (`build_batch_size`), multiplied out to 3,365 cards.
-
-Before any representation is computed, every reference scan is resized to the rectified size (360×503). That way, each index describes exactly what the detector will hand the identifier at query time. Location scans are already portrait (sideways), matching the detector's warp, so they are used as-is.
-
-<a id="sec-3-2"></a>
-
-### 3.2 `phash_table.npz`: perceptual-hash table
-
-**What it is:** a compressed NumPy archive with three arrays:
-
-- `ids`: `int32`, one SQLite card id per row.
-- `hashes`: `uint8`, shape (cards, 64); each row is the card's 64 hash bits stored as 0/1.
-- `hash_size`: the hash width it was built with (8 → 8×8 = 64 bits).
-
-**How a hash is made:** the card is converted to grayscale and shrunk, then a 2-D DCT (discrete cosine transform) splits it into frequency components. The 8×8 lowest-frequency coefficients describe the card's overall light/dark layout. Each bit records whether one coefficient is above or below their median. Fine detail, small noise and JPEG artefacts barely change it; a different card changes many bits.
-
-**What it does at query time:** `phash` hashes the crop the same way, compares it with all 3,365 rows in one NumPy operation, and counts differing bits (the Hamming distance). The fewest differing bits wins.
-
-**Why it's used:** it is the cheapest possible whole-card comparison: 41 KB on disk, ~1 ms per query, no model and no search structure (64 bits × 3,365 cards is small enough to check every row). That makes it the baseline for the benchmark and a fast first pass. The price is that a crop shifted by a few pixels, or glare, flips bits too (§6.2).
-
-<a id="sec-3-3"></a>
-
-### 3.3 `sift.pkl` / `orb.pkl`: per-card keypoints and descriptors
-
-**What it is:** a pickled dictionary:
-
-```text
-{
-  "detector": "SIFT" | "ORB",       # settings the file was built with
-  "max_keypoints": 500,
-  "target_size": (360, 503),
-  "cards": {
-    <card id>: {
-      "pts":  float32 (n, 7)        # x, y, size, angle, response, octave, class_id per keypoint
-      "desc": uint8   (n, 128)      # SIFT: 128 gradient-histogram values per keypoint
-              uint8   (n, 32)       # ORB: 256 binary comparisons, packed into 32 bytes
-    }, ...
-  }
-}
-```
-
-A **keypoint** is a distinctive spot on the card, such as a corner or a blob of contrast. Its **descriptor** summarises the pixels around it, so the same spot can be found again in another photo, even rotated, scaled or partly covered. SIFT descriptors are richer and compared by L2 (Euclidean) distance. ORB descriptors are binary, compared by Hamming distance, and much cheaper to compute and compare.
-
-**What it does at query time:** this file is the **verification** half of `sift` / `orb`. For each candidate card, the query's descriptors are matched against that card's descriptors, and Lowe's ratio test drops ambiguous matches. RANSAC then checks whether the surviving matches' **positions** (`pts` x, y) fit one consistent perspective transform. Real matches line up geometrically and chance matches don't, so the inlier count is a strong signal that the card really is the same one.
-
-**Why it's used, and why it's stored this way:**
-
-- RANSAC needs keypoint positions, not just descriptors, so the per-card layout must be kept. A flat descriptor index alone can't verify geometry.
-- Cards have different numbers of keypoints (usually 500; up to ~503 for SIFT, because OpenCV keeps keypoints tied at the cutoff), so a dictionary of per-card arrays fits better than one rectangular array.
-- Keypoints are stored as plain `float32` rows instead of OpenCV `KeyPoint` objects. Millions of Python objects would make the pickle much bigger and slow to load.
-- It is the only file `*_exhaustive` mode needs, which makes it the ground truth the shortlist is checked against.
-
-<a id="sec-3-4"></a>
-
-### 3.4 `sift.faiss` / `orb.faiss` + `.ids.npy`: global descriptor index (shortlist)
-
-**What it is:**
-
-- **`<algo>.faiss`:** every reference descriptor from every card (~1.68 M rows) in one FAISS IVF (inverted file) index. The descriptor space is split into 4,096 clusters (`features.index_nlist`), and each descriptor is filed under its nearest cluster centre.
-  - SIFT: `IndexIVFScalarQuantizer`, 8-bit, L2 distance. 8-bit storage is lossless here, because SIFT values are already 0–255 (they are stored as `uint8` in the `.pkl`).
-  - ORB: `IndexBinaryIVF`, Hamming distance on the 256-bit descriptors.
-  - The clustering is trained on a fixed-seed sample of 160,000 descriptors, so rebuilds are identical.
-- **`<algo>.ids.npy`:** `int32`, one card id per FAISS row. FAISS only knows row numbers; this file says which card each row's descriptor came from.
-
-**What it does at query time:** this is the **candidate** half of `sift` / `orb` in `shortlist` mode. Each of the query's ~500 descriptors looks up its single nearest neighbour among all 1.68 M reference descriptors, searching only the 2 nearest clusters (`features.index_nprobe`). Each neighbour votes for the card it belongs to, via `.ids.npy`. The 10 most-voted cards (`features.shortlist_size`) go on to RANSAC verification against the `.pkl`.
-
-**Why it's used:** verification is accurate but costs a few milliseconds per card. Running it on all 3,365 cards (`exhaustive` mode) takes 8–20 s per query. One approximate nearest-neighbour search over all descriptors narrows that to 10 cards in 4–20 ms, so `orb` drops to ~30 ms and `sift` to ~80–105 ms. On the test set, the true card was in the shortlist for 50 of 50 queries. Being approximate is fine here, because RANSAC re-checks every shortlisted card exactly.
-
-<a id="sec-3-5"></a>
-
-### 3.5 `dinov3.faiss` / `radio.faiss` + `.ids.npy` + `.meta.json`: embedding indices
-
-**What it is:**
-
-- **`<model>.faiss`:** a FAISS `IndexFlatIP` holding one **embedding** per card: 384 numbers for DINOv3 (its final CLS token), 2,304 for RADIO (its teachers' summary tokens concatenated). Every row is L2-normalized, so inner product equals cosine similarity.
-- **`<model>.ids.npy`:** `int32`, the card id of each row.
-- **`<model>.meta.json`:** the settings the embeddings were made with: `model`, `input_size` (224×224 or 320×448), `target_size` (360×503) and `dim`.
-
-An **embedding** is a neural network's summary of a whole image as a vector. Visually similar images get vectors pointing in similar directions. DINOv3 here was fine-tuned on trading cards with blur, perspective and colour augmentation, so a blurry or tilted photo of a card should still land close to that card's clean scan.
-
-**What it does at query time:** `dinov3` / `radio` embed the crop (on the GPU), normalize it, and compare it with all 3,365 rows. The highest cosine similarity wins.
-
-**Why it's used, and why it's stored this way:**
-
-- **Exact flat search instead of IVF:** 3,365 vectors is tiny. Checking every row takes well under 1 ms, so an approximate index would add error for no speed gain. Nearly all the identifier's time is the network's forward pass, not the search.
-- **`.meta.json`:** an embedding depends on the model and on exactly how the crop was resized before the model saw it. If `benchmark.yaml`'s input size or `camera.yaml`'s rectified size changes, old embeddings no longer match new queries. That wouldn't crash; accuracy would just quietly drop. The sidecar lets the identifier detect this and refuse to load.
-- **One index serves every device:** embeddings from FP16 on CUDA, FP32 on Apple MPS or FP32 on CPU differ only by rounding, so there is no separate GPU or CPU index. `dinov3` and `dinov3_cpu` load the same `dinov3.faiss`. The current files were built on the CPU and scored identically when queried from the GPU (§7.2). `.meta.json` deliberately records no device or precision, because neither makes an index stale.
-
-<a id="sec-3-6"></a>
-
-### 3.6 Alignment and staleness checks
-
-Every index row must point at the right card. A misaligned file doesn't crash; it silently reports the wrong card. Three things guard against that:
-
-1. **Rows follow the SQLite catalog.** `02a_build_indices.py` walks `CardDatabase.all_records()` in primary-key order, so every per-card index (`phash`, the `.pkl`s, the embedding indices) has each catalog id exactly once, in id order. The global descriptor index's `.ids.npy` repeats each card's id once per descriptor, in the `.pkl`'s card order.
-2. **Each file records its build settings, and the loader compares them with the current config:**
-
-   | Index | Records | Refuses to load (`ValueError`) when |
-   | --- | --- | --- |
-   | `phash_table.npz` | `hash_size` | `phash.hash_size` changed |
-   | `<algo>.pkl` | detector, `max_keypoints`, `target_size` | `features.max_keypoints` or the rectified size changed |
-   | `<algo>.faiss` + `.ids.npy` | — | row count or row → card order doesn't match the `.pkl` (e.g. one file rebuilt without the other) |
-   | `<model>.faiss` + `.meta.json` | model, input size, target size, dim | input size, rectified size or model changed; FAISS row count ≠ `.ids.npy` length |
-
-   A missing file raises `FileNotFoundError`. Every error names the `02a_build_indices.py --index …` command that fixes it.
-3. **`tests/test_indices.py` checks both directions:**
-   - The real files match the live catalog: same ids, same order, no duplicates, correct shapes and dimensions, unit-length embeddings, and keypoints inside the 360×503 crop.
-   - Every loader fails cleanly on small temporary indices that are missing, stale or misaligned.
-
-   The keypoint-position check found one corrupt SIFT keypoint (card 3585, x ≈ 5×10²¹) in the earlier build. `sift.pkl` and `sift.faiss` were rebuilt on 2026-11-17 and now pass.
-
-**When to rebuild:**
-
-| You changed | Rebuild |
-| --- | --- |
-| The catalog (`01_ingest_catalog.py` re-run with new cards) | `--index all` |
-| `camera.yaml → rectification` size | `--index all` |
-| `phash.hash_size` | `--index phash` |
-| `features.max_keypoints` or `features.index_nlist` | `--index sift` and/or `--index orb` |
-| `foundation.<model>.input_width/height`, or the model weights | `--index <model>` |
-| Thresholds (`max_hamming_distance`, `lowe_ratio`, `min_inliers`, `min_similarity`, `shortlist_size`, `index_nprobe`, …) | nothing: these are read at query time |
-
----
-
-<a id="sec-4"></a>
-
-## 4. Setup pipeline
-
-<a id="sec-4-01-ingest-catalog"></a>
-
-### `01_ingest_catalog.py`: catalog → database + images
-
-1. Reads `data/allCards.json`.
-2. Keeps each card's `id`, `simpleName` and full-size image URL.
-3. Downloads the images, 8 at a time, skipping ones already on disk.
-4. Writes `data/lorcana_cards.db` with the single table `cards(id, simple_name, image_path)`.
-
-Result: 3,365 cards (one image returns 404 Not Found on the server) and 2,652 distinct names. A re-run with images present takes a few seconds; a first download takes several minutes.
-
-<a id="sec-4-02a-build-indices"></a>
-
-### `02a_build_indices.py`: reference images → lookup indices
-
-Builds the files described in §3, one `--index` at a time or all of them. `dinov3` and `radio` embed in batches of 16 on whatever `get_device()` picks. The script prints the device, and frees the model and GPU cache before the next model loads.
-
-<a id="sec-4-02b-generate-detector-scenes"></a>
-
-### `02b_generate_detector_scenes.py` / `02c_train_yolo_obb.py`: scans → detector
-
-`02b` renders 7,000 / 1,500 / 1,500 labelled train / val / test scenes (`generate.yaml`, `corruption.yaml`); `02c` trains `models/best.pt` on them (`train.yaml`). See `yolo_obb` in §5.
-
-<a id="sec-4-03c-generate-corrupted-cards"></a>
-
-### `03c_generate_corrupted_cards.py`: scans → corrupted crops
-
-2,000 crops of random cards, each warped from slightly misplaced corners (as a detector's never land exactly) and degraded with the `corruption.yaml` mix. `labels.csv` gives each crop's card id and the corruptions drawn. These are the harness's identifier-only input (§7.5).
-
----
-
-<a id="sec-5"></a>
-
-## 5. Stage 1: detectors
-
-<a id="sec-5-classical"></a>
-
-### `classical`: contour detector (`src/detection/classical.py`)
-
-#### How it runs
-
-1. Shrinks the frame to 960 px wide for the search. Cards are still cut from the full-resolution frame.
-2. Applies CLAHE (local contrast equalization) to the LAB lightness channel.
-3. Gaussian blur → grayscale → Canny edges, plus a dilated-then-eroded copy that bridges small gaps in outlines.
-4. Fits a minimum-area rotated rectangle to each contour and keeps it only if:
-   - its area is 1–90% of the frame;
-   - its aspect ratio is within 0.15 of 0.716;
-   - its rectangularity is at least 0.9.
-5. Keeps the largest of each set of nested outlines.
-6. Orders the corners TL, TR, BR, BL (rotating sideways cards upright), then applies a perspective warp to 360×503.
-
-**Output:** `DetectedCard(rectified_crop, quad_points, confidence=1.0, metadata={bbox, area_ratio, rectangularity})`, largest card first.
-
-**Time:** ~8 ms per 1080p frame (~24 ms without the 960 px search). The time barely changes with the number of cards.
-
-**Overlaps:** when `detectors.mask_overlaps` is on, the lower of two overlapping cards gets the top card blacked out of its crop (`detection/occlusion.py`).
-
-**Scoring:** `confidence` is always 1.0. The harness scores it against the 02b test scenes (§7.5). On the full run's 1,500 test scenes it found only 9.8% of labelled cards (precision 0.83, mean IoU 0.88) and fired on 3.9% of the card-free scenes: most synthetic scenes are busy, overlapping layouts it was never meant for (§7.6).
-
-#### Limits
-
-- It needs a plain, contrasting background. Touching cards or busy wood grain can merge or be missed.
-- On small cards (~180 px tall), the outline can include a few pixels of table. That shifts pHash noticeably.
-
-<a id="sec-5-yolo-obb"></a>
-
-### `yolo_obb`: learned oriented-box detector (`src/detection/yolo_obb.py`)
-
-#### How it runs
-
-1. Runs YOLO26n-OBB (`models/best.pt`) on the full frame at `imgsz` 640, `conf` 0.50, NMS IoU 0.70 (`benchmark.yaml`), on the runtime device with FP16 on CUDA. NMS was 0.45 until 2026-12-12: at that setting two genuinely overlapping cards (stacks, fanned hands) were often treated as one, and cards 40–55% covered were found only 69% of the time. On 300 test scenes, 0.70 raised recall from 92.8% to 99.75% (precision 99.96% → 99.89%). The full run in §7.6 (2026-12-12) uses 0.70; the first full run (2026-12-08) used 0.45.
-2. Takes each box's 4 corners in full-resolution frame pixels, most confident first.
-3. Warps each to 360×503 with the same `warp_card` as `classical`, so identifiers get identical crops from either detector.
-4. Masks overlaps like `classical` (`detection/occlusion.py`).
-
-**Output:** `DetectedCard(rectified_crop, quad_points, confidence, metadata={bbox, obb_xywhr, angle_deg, class_id, class_name})`.
-
-**Training:** `02b` renders synthetic tables from the reference scans, so labels are exact and nothing is annotated by hand. Labels are always the card's whole outline, even where it is covered, which the warp needs. `02c` fine-tunes Ultralytics' pretrained YOLO26n-OBB on 7,000 scenes for up to 30 epochs and picks `best.pt` on 1,500 val scenes. The idea of pasting reference scans onto backgrounds at known corners follows the detector recipe of [matteot11/open-card-collector](https://github.com/matteot11/open-card-collector) (MIT), adapted for Lorcana and YOLO26.
-
-**Real-camera accuracy:** the cheapest improvement is photos of your own table and playmats with no cards on them, added to `data/backgrounds/` (`paths.yaml` → `detector_training.backgrounds_dir`) before running `02b` again. Half of the scenes use a real photo as their background (the other half are synthetic), so the model sees the surfaces it will actually run on.
-
-**Scoring** (`tests/test_yolo_detector.py`, 1,500 held-out test scenes, polygon IoU ≥ 0.5): at NMS IoU 0.70, precision 0.9986, recall 0.9961, mean IoU 0.936, no detections on any of the 77 card-free scenes (2026-12-12). At the old 0.45 it was precision 0.9994, recall 0.930, mean IoU 0.938: the misses were heavily covered cards that NMS merged with the card on top.
-
-**Time:** 55 ms median per 1024-px scene on the RTX 3060 Ti over the full run's 1,500 test scenes (p95 96 ms), including occlusion masking. Startup is 0.24 s to load plus 1.28 s for the first frame. Not yet profiled or tuned.
-
-#### Limits
-
-- No face-down cards: the catalog has no card-back scan, so `02b` never draws one and the model won't detect face-down cards or decks.
-- Heavily covered cards are the main source of misses (see Scoring).
-
----
-
-<a id="sec-6"></a>
-
-## 6. Stage 2: identifiers, and how each is scored
-
-All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
-
-- `predicted_ids`: up to `top_k` card ids, best first.
-- `scores`: one number per id in [0, 1], higher is better. **The formula is different for every identifier, so scores are not comparable across identifiers.**
-- `metadata["confident"]`: the identifier's own yes/no on whether Top-1 can be trusted. The sandbox draws Top-1 green when true and orange with "?" when false.
-
-| Identifier | Ranked by | `score` | `confident` when | Threshold in `benchmark.yaml` |
-| --- | --- | --- | --- | --- |
-| `ocr` | Levenshtein edit distance of name (low = good) | 1 − distance ÷ longer name length | best distance ≤ 5 **and** not tied with another name | `ocr.max_edit_distance: 5` |
-| `phash` | Hamming distance of 64-bit hash (low = good) | 1 − bits ÷ 64 | best distance ≤ 14 bits | `phash.max_hamming_distance: 14` |
-| `sift` / `orb` | RANSAC inlier count (high = good) | min(1, inliers ÷ 50) | any card reached ≥ 8 inliers; cards below 8 aren't returned at all | `features.min_inliers: 8` |
-| `dinov3` / `radio` | Cosine similarity of embeddings (high = good) | cosine similarity | Top-1 ≥ 0.80 | `foundation.<model>.min_similarity: 0.80` |
-
-<a id="sec-6-1"></a>
-
-### 6.1 `ocr`: read the name (`src/identification/ocr.py`)
-
-1. Crops the name banner (`camera.yaml → ocr_regions.title_box`; locations use `location_title_box`).
-2. Upscales the crop 3× and adds a 15 px border.
-3. Runs RapidOCR (local ONNX) for detection, angle classification and recognition. The detector input is capped at 960 px.
-4. Normalizes the text to the catalog's `simple_name` format, for example `ARIEL 3 4 On Human Legs` → `ariel on human legs`.
-5. Ranks every name by edit distance. If only the start of a name was read, it is also compared against that many leading words, at a cost of +1 edit.
-
-**Files:** `models/*.onnx` and the database. No index.
-
-**Time:** ~107 of ~110 ms is RapidOCR (CPU).
-
-**Strengths:** independent of the card art and glare on it.
-
-**Weaknesses:**
-
-- Collapses below ~250 px card height, because the version subtitle becomes unreadable. A bare name then ties every version of that character.
-- A few full-art frames print the name outside the title box.
-- It can never tell reprints apart.
-
-<a id="sec-6-2"></a>
-
-### 6.2 `phash`: whole-card perceptual hash (`src/identification/phash.py`)
-
-1. Converts the crop to grayscale.
-2. Takes a DCT and keeps the signs of the 8×8 low-frequency coefficients against their median, giving 64 bits.
-3. Computes the Hamming distance to all 3,365 hashes in one NumPy operation.
-
-**Files:** `phash_table.npz` (§3.2).
-
-**Time:** ~1 ms.
-
-**Strengths:** by far the fastest and smallest.
-
-**Weaknesses:**
-
-- **Sensitive to crop alignment.** A 180 px card cut 7 px too wide moved 12 bits and matched the wrong card, which was reported as confident.
-- It will also be sensitive to glare, sleeves and lighting.
-
-<a id="sec-6-3"></a>
-
-### 6.3 `sift` / `orb`: local keypoints + geometric verification (`src/identification/features.py`)
-
-1. Detects up to 500 keypoints on grayscale: SIFT has 128-value descriptors (L2 distance), ORB has 256-bit descriptors (Hamming distance).
-2. **Candidates** (`features.search`):
-   - `shortlist` (default): each query descriptor finds its nearest neighbour in the global FAISS index (§3.4). Each neighbour votes for its card, and the 10 most-voted cards go on.
-   - `exhaustive` (`sift_exhaustive` / `orb_exhaustive`): every card goes on. This needs only the `.pkl` and is the ground truth the shortlist approximates.
-3. **Verification** per candidate (§3.3): k=2 brute-force matching, Lowe's ratio test (0.75), then a RANSAC homography (5 px) if at least 10 matches survive. Candidates are ranked by inliers, with ratio-test survivors breaking ties.
-
-**Files:** `<algo>.pkl` + `<algo>.faiss` + `<algo>.ids.npy` (exhaustive mode uses only the `.pkl`).
-
-**Device:** CPU only. OpenCV here has no CUDA support and FAISS is `faiss-cpu` (there is no `faiss-gpu` for Windows), so a GPU doesn't change these numbers.
-
-| Time split | Detect + describe | Shortlist search | Verify 10 cards | Total |
-| --- | --- | --- | --- | --- |
-| SIFT | ~22 ms | ~20 ms | ~57 ms | ~80–105 ms |
-| ORB | ~5 ms | ~4 ms | ~23 ms | ~30 ms |
-
-**Shortlist vs exhaustive:** the shortlist is ~250× faster than exhaustive for ORB and ~150–250× for SIFT, with the same Top-1 accuracy (§7). It contained the true card for 50 of 50 test queries at every setting tried.
-
-**Strengths:**
-
-- RANSAC requires matches to fit one geometric transform, so this is the most principled defence against wrong-but-confident answers.
-- Robust to partial occlusion and perspective.
-
-**Weaknesses:**
-
-- Large indices (SIFT ~500 MB).
-- SIFT is ~3× slower than ORB.
-- Reprints with the same art verify equally well.
-
-<a id="sec-6-4"></a>
-
-### 6.4 `dinov3` / `radio`: foundation-model embeddings (`src/identification/foundation.py`)
-
-1. Resizes the crop to 360×503, then to the model input: DINOv3 224×224 (square, as it was trained), RADIO 320×448 (multiples of its 16 px patch).
-2. Converts to RGB [0, 1] and applies the model's mean/std normalization (RADIO normalizes internally).
-3. Runs one forward pass. DINOv3 gives `pooler_output`, its final CLS token (384-d). RADIO gives its summary vector (2304-d, its teachers' CLS tokens concatenated).
-4. L2-normalizes the vector and searches the exact `IndexFlatIP` (§3.5), where inner product equals cosine similarity. The search takes well under 1 ms; nearly all the time is the forward pass.
-
-**Device** (`src/utils/device.py`): with `runtime.device: auto`, `get_device()` picks the best backend the machine has.
-
-| Machine | Device | Precision | Notes |
-| --- | --- | --- | --- |
-| Windows + NVIDIA (this PC) | `cuda` | FP16 (autocast) | Needs a CUDA torch build; torch 2.15 is only published for `cu132`; `uv sync` installs it from that index (see `pyproject.toml`) |
-| Apple Silicon Mac | `mps` | FP32 | The standard PyPI torch that `uv sync` installs includes MPS. Any op without an MPS kernel runs on the CPU instead of crashing, because `src/__init__.py` sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before torch is imported. `get_device()` warns if it's off |
-| Anything else | `cpu` | FP32 | — |
-
-- Setting `device: cuda` or `mps` explicitly raises an error if that backend is missing, rather than quietly falling back to the CPU.
-- FP16 is CUDA-only (`supports_fp16`). On the 150-card test it gave the same Top-1 as FP32 on the CPU.
-- Measured on this PC: peak GPU memory is 94 MiB for DINOv3 and 396 MiB for RADIO (§2.6, matched by the full run), so both fit easily in 8 GB, even together.
-
-**GPU vs CPU side by side:** passing `device="cpu"` (or choosing `dinov3_cpu` / `radio_cpu` in the sandbox) forces the CPU, the same way `search="exhaustive"` gives the `sift` / `orb` baseline. It uses the same model, index and code; only the device and precision change.
-
-| | `dinov3` (GPU, FP16) | `dinov3_cpu` (FP32) | `radio` (GPU, FP16) | `radio_cpu` (FP32) |
-| --- | --- | --- | --- | --- |
-| Median (p95) per card | 11.8 ms (12.9 ms) | 39.7 ms (44.5 ms) | 12.3 ms (13.2 ms) | 378 ms (415 ms) |
-| GPU speed-up | **3.4×** | — | **31×** | — |
-| 5 cards in a row | 62 ms | 186 ms | 62 ms | 1,922 ms |
-| Embed the catalog (`02a --index …`) | ~9 s | ~2 min | ~21 s | ~19 min |
-| Top-1 @ 503 / 300 / 180 px | 100 / 100 / 100% | 100 / 100 / 100% | 100 / 100 / 100% | 100 / 100 / 100% |
-| Exact printing @ 300 / 180 px | 98.0 / 94.7% | 98.0 / 94.7% | 96.7 / 95.3% | 96.7 / 95.3% |
-| Peak GPU memory | 94 MiB | — | 396 MiB | — |
-
-- **The GPU erases the difference between the models.** On the CPU, RADIO's bigger network (2304-d output, 320×448 input) costs ~10× DINOv3. On the GPU both finish in ~12 ms, because what remains is mostly the fixed cost of resizing, copying the crop to the GPU and launching the work, not the model itself.
-- **Accuracy is identical:** every Top-1 and exact-printing figure matches between FP16 on the GPU and FP32 on the CPU.
-
-**Files:** `models/<model>/`, `<model>.faiss` + `.ids.npy` + `.meta.json`.
-
-**Strengths:**
-
-- On the GPU, both run at ~12 ms per card, so about two cards fit in a 33 ms frame.
-- On the GPU, RADIO is no slower than DINOv3; on the CPU it is ~10× slower (see the side-by-side table).
-- DINOv3 is card-tuned (trained with blur, perspective and colour augmentation) and has a tiny index.
-- Neither model depends on text size or keypoints.
-
-**Weaknesses:**
-
-- `identify()` embeds one crop per forward pass, so 5 cards take ~5× as long (~62 ms on the GPU). `extract_embeddings()` already accepts a batch, so batching all cards in a frame is an easy future speed-up.
-- Start-up (model + index load) is 0.6 s for DINOv3 and 1.35 s for RADIO on the GPU in the full run, once the process has already set up CUDA. The first GPU model in a fresh process (as in the sandbox) also pays several seconds of CUDA initialization.
-- RADIO's index is 6× bigger than DINOv3's.
-- The 0.80 confidence threshold has **not been validated** on non-cards. That's a detector question: a crop with no card only reaches an identifier through a false detection. `pipelines.csv`'s `fp_confident` shows what happens then (full run: `yolo_obb` made only 8 such boxes in 1,500 scenes). Cards missing from the catalog are still untested.
-
----
-
-<a id="sec-7"></a>
-
-## 7. Comparison
-
-<a id="sec-7-1"></a>
-
-### 7.1 How the comparison is scored
-
-For each of the 150 sample cards at each simulated height:
-
-- **Top-1:** Top-1's `simple_name` equals the true card's name. Names are compared rather than ids because reprints share a name and often identical art.
-- **Top-5:** the true name is anywhere in the top 5.
-- **Exact printing:** Top-1 id equals the true id, which is stricter.
-- **Confident & wrong:** `confident` was true but Top-1 was wrong. **This is the worst live failure**, because the UI shows a green, wrong label.
-- **Latency:** wall-clock time of `identify()` on one crop after one warm-up call; median and p95. GPU timings call `sync_device()` before and after, so they include all queued GPU work.
-- **Start-up:** time to construct the identifier (load model and index).
-- **5-card table:** a synthetic 1080p green table with five 320 px cards, through `classical` and then the identifier; cards named correctly and total identification time. The `dinov3` / `radio` rows (GPU and `_cpu`) time 5 sequential `identify()` calls, as the sandbox's background process makes them.
-
-Exhaustive modes were run on a 12-card sample at 300 and 180 px only, because each query takes 8–40 s.
-
-<a id="sec-7-2"></a>
-
-### 7.2 Accuracy
-
-| Identifier | Top-1 @ 503 / 300 / 180 px | Top-5 @ 180 px | Exact printing @ 300 px | Confident & wrong @ 180 px |
-| --- | --- | --- | --- | --- |
-| `phash` | 100 / 100 / 100% | 100% | 96.7% | 0% |
-| `orb` | 100 / 100 / 100% | 100% | 97.3% | 0% |
-| `sift` | 100 / 100 / 100% | 100% | 98.7% | 0% |
-| `dinov3` (GPU, FP16) | 100 / 100 / 100% | 100% | 98.0% | 0% |
-| `dinov3_cpu` (FP32) | 100 / 100 / 100% | 100% | 98.0% | 0% |
-| `radio` (GPU, FP16) | 100 / 100 / 100% | 100% | 96.7% | 0% |
-| `radio_cpu` (FP32) | 100 / 100 / 100% | 100% | 96.7% | 0% |
-| `ocr` | 98.7 / 96.7 / 35.3% | 61.3% | 77.3% | 2.7% |
-| `orb_exhaustive` (n=12) | — / 100 / 100% | 100% | 91.7% | 0% |
-| `sift_exhaustive` (n=12) | — / 100 / 100% | 100% | 100% | 0% |
-
-**Reading this table:** on clean reference crops, every image-based identifier is perfect, so **this test does not separate them**. It only shows that each one works end to end, that FP16 on the GPU costs no accuracy, and that OCR depends on card size. The OCR @ 180 px figure swings between runs (48.6% in an earlier run, 35.3% now); treat it as "unusable" rather than as a precise number. Separating the image methods needs real footage and the corruption sweeps (blur, tilt, glare, occlusion) in `benchmark.yaml`. The full benchmark run (§7.6) does separate them on the sweeps.
-
-<a id="sec-7-3"></a>
-
-### 7.3 Latency and cost
-
-| Identifier | Median (p95) per card | Start-up | 5-card table | Index on disk | Fits a 33 ms frame? |
-| --- | --- | --- | --- | --- | --- |
-| `phash` | 1 ms (2 ms) | 0.01 s | 5/5, 6 ms | 41 KB | Yes, even with 5 cards |
-| `dinov3` (GPU) | 12 ms (13 ms) | 0.5 s | 5/5, ~62 ms | 5 MB (+86 MB model) | ~2 cards |
-| `radio` (GPU) | 12 ms (13 ms) | 1.35 s | 5/5, ~62 ms | 31 MB (+393 MB model) | ~2 cards |
-| `orb` | 30 ms (70 ms) | 0.26 s | 5/5, 190 ms | 175 MB | 1 card at the median |
-| `dinov3_cpu` | 40 ms (45 ms) | 0.08 s | 5/5, 186 ms | 5 MB (+86 MB model) | No |
-| `sift` | 80–105 ms (170 ms) | 0.94 s | 5/5, 612 ms | 501 MB | No |
-| `ocr` | 110 ms (255 ms) | 0.44 s | 5/5, 701 ms | none (+16 MB models) | No |
-| `radio_cpu` | 378 ms (415 ms) | 0.51 s | 5/5, 1,922 ms | 31 MB (+393 MB model) | No |
-| `orb_exhaustive` | ~8 s (15 s) | 0.06 s | — | 101 MB | No: offline baseline only |
-| `sift_exhaustive` | ~14–20 s (20–39 s) | 0.56 s | — | 263 MB | No: offline baseline only |
-
-Start-up is the full run's `load_ms` (§7.6): building the model and loading its index, after the benchmark has already paid the one-off process costs (imports, CUDA context, cuBLAS / cuDNN; §7.5). The `*_cpu` variants load fastest because their weights are still in the OS file cache from the GPU run just before. In a fresh process every model also pays ~2.15 s of shared imports, and the GPU models a slow first call; §7.7 has those cold figures.
-
-On the GPU, DINOv3 and RADIO are now the **fastest identifiers after pHash**, and they have the tightest p95 of the useful options. Their cost doesn't depend on image content, unlike SIFT/ORB, whose verification time varies with how many keypoints match.
-
-<a id="sec-7-4"></a>
-
-### 7.4 Summary of trade-offs
-
-| | Best at | Main risk | Use it for |
-| --- | --- | --- | --- |
-| `phash` | Speed, size | Crop misalignment, glare: confident-wrong at the threshold edge | First pass on well-cropped cards |
-| `dinov3` | Learned robustness to blur, perspective and colour (by training); fast, steady latency on GPU | Unvalidated confidence threshold; 3.4× slower on CPU (`dinov3_cpu`) | Default live identifier on a GPU machine (CUDA or Apple Silicon) |
-| `radio` | General-purpose features; same GPU speed as DINOv3 | Not card-tuned; 393 MB model; 6× DINOv3's index; 31× slower on CPU (`radio_cpu`) | Research comparison against the card-tuned DINOv3; GPU only in practice |
-| `dinov3_cpu` / `radio_cpu` | Baseline the GPU speed-up is measured against | Same accuracy, 3.4× / 31× the time | GPU-vs-CPU latency comparison |
-| `orb` | Speed with geometric verification, no GPU needed | Fewer, weaker keypoints in blur or low light | Default live identifier on a CPU-only machine |
-| `sift` | Strongest keypoint matching | 3× ORB's time, 500 MB index | When ORB fails to verify |
-| `ocr` | Independent of art | Card size ≥ ~250 px required; can't split reprints | Tie-breaker or cross-check on large cards |
-| `*_exhaustive` | Ground truth for the shortlist | Seconds per card | Validating shortlist settings offline |
-
-<a id="sec-7-5"></a>
-
-### 7.5 Benchmark (`04a_run_benchmark.py` on `src/evaluation/`)
-
-§7.2–7.3 were measured on clean crops by hand. `04a_run_benchmark.py` replaces them with logged, repeatable runs:
-
-```text
-python scripts/04a_run_benchmark.py                                   # the full run (102 runs)
-python scripts/04a_run_benchmark.py --limit 200 --scene-limit 100     # smoke run on a slice
-python scripts/04a_run_benchmark.py --dry-run                         # list the runs, run nothing
-python scripts/04a_run_benchmark.py --source corrupted_cards --identifiers phash,dinov3 --sweep blur
-python scripts/04a_run_benchmark.py --source scenes --detectors yolo_obb --pipeline-identifiers none,dinov3
-python scripts/04a_run_benchmark.py --run-name full_1208 --resume     # carry on after a crash / Ctrl-C
-python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
-```
-
-**What the full run does:**
-
-1. Every identifier (`--identifiers all`, the default) on the 2,000 crops from 03c, except the two `*_exhaustive` baselines: they take seconds per card, so they run on only the first `--exhaustive-limit` crops (default 100) with `--exhaustive-warmup` warm-up calls (default 1), adding about 55 min (`sift_exhaustive` ~18 s and `orb_exhaustive` ~6 s per crop in the 2026-12-12 run). `--identifiers live` leaves them out.
-2. The same crops at every non-zero `benchmark.yaml corruption_sweeps` level (`--sweep`, default all of blur, tilt, glare, occlusion). The plain run counts as level 0. Each model loads once for its plain run and all its sweep levels. `--sweep-identifiers` defaults to the identifiers minus the `*_cpu` baselines, which match the GPU model's accuracy at ~10× the time.
-3. `--detectors` (default `classical,yolo_obb`) × `--pipeline-identifiers` (default `none,phash,orb,dinov3`; `none` scores the detector alone) on the 1,500 test scenes from 02b.
-
-**Output**, one folder per `--run-name` (default: the start time):
-
-| File | Compares |
-| --- | --- |
-| `raw_logs/<run>/<source>__<pipeline>.{cards,frames}.csv`, `.meta.json` | Raw rows of every run (see below) |
-| `summary_tables/<run>/identifiers.csv` | Identifiers on the plain crops: Top-1/5 by id and name with error bars (`top1_lo` / `top1_hi`), `confident` calibration, for `sift` / `orb` `shortlist_recall` and where misses happened (`miss_not_shortlisted` / `miss_after_shortlist`), median / p95 / mean ms, fps, `load_ms`, `first_call_ms`, peak GPU memory, errors |
-| `sweeps.csv`, `sweeps_top1.csv`, `sweeps_top5.csv` | Accuracy (Top-1 and Top-5 with error bars) and latency per identifier × corruption × level; Top-1 and Top-5 as wide tables (identifier × level) |
-| `exhaustive.csv` | `sift` / `orb` (shortlist) vs. their `*_exhaustive` baseline on exactly the same 100 crops (`--exhaustive-limit`): Top-1 by id and name, how often both pick the same card, how many crops only one of them got right, median ms and speed-up. Shows what the shortlist costs in accuracy |
-| `corruptions.csv` | Top-1 per identifier × 03c corruption on the plain crops: with vs. without, the raw difference, and `adjusted_effect` (a logistic regression over every corruption flag, so co-occurring corruptions are held apart), plus a `(none)` row for clean crops. Built from the raw logs joined to `labels.csv`, so it needs no extra run |
-| `detectors.csv` | Precision and recall with error bars (resampling whole scenes), mean IoU, false detections on card-free scenes, detect ms, startup |
-| `pipelines.csv` | Detector + identifier: detector recall and end-to-end Top-1 with error bars (resampling whole scenes), end-to-end Top-5 (found **and** named right), Top-1 on found cards only, detect / identify / total ms per frame, end-to-end fps, total startup, peak memory. By card height in the frame (`benchmark.yaml evaluation.card_height_bands_px`, default <150 / 150–190 / 190–300 / 300+ px): `cards_<band>` labelled, `found_<band>` scanned, `found_top1_<band>` and `e2e_top1_<band>`. By crop orientation: `upright_share`, `found_upright` / `found_turned` and Top-1 on each |
-| `startup.csv` | Every model: load, cold first call, warm median, and how much slower the cold call is |
-| `latency.csv` | Every run × stage (detect, identify, frame total): count, mean, median, p95, min, max, fps |
-| `run.json` | Arguments, hardware, git commit |
-
-**Charts:** `python scripts/05_generate_plots.py [--run-name <run>] [--format svg] [--only sweeps_top1,...]` draws the newest run (or `--run-name`) into `results/figures/<run>/`:
-
-- **Identifiers:** `identifier_accuracy_vs_latency`, `identifier_top1_vs_top5`, `identifier_latency_spread` (from the raw logs).
-- **Damage:** `sweeps_top1`, `sweeps_top5`, `corruption_effects` (heatmap from `corruptions.csv`; bold = a real effect).
-- **`sift` / `orb`:** `exhaustive_vs_shortlist`, `shortlist_misses`.
-- **Pipelines:** `pipeline_accuracy`, `pipeline_accuracy_by_size` (Top-1 on found cards per card-height band, one panel per detector, each band labelled with the cards scanned), `pipeline_accuracy_by_orientation` (upright vs. turned crops), `pipeline_latency_breakdown`, `pipeline_latency_vs_cards` (from the raw frame logs).
-- **Start-up:** `startup` (warm process, from `04a`); `startup_cold` and `memory_cold` (from `04b`: the run's own folder if it holds `startup_cold_summary.csv`, else the newest `04b` run).
-
-Error bars and bands are drawn wherever the table has `*_lo` / `*_hi` columns. A chart whose input is missing is skipped with a note.
-
-Each run is saved as soon as it finishes, so an interrupted benchmark loses only the run in progress. Restarting without `--resume` on a folder that already has runs is refused.
-
-**Two kinds of run** (the harness):
-
-- **Identifier only** (`run_identifier`): one row per crop.
-- **Detector + identifier** (`run_pipeline`): each detection is matched one-to-one to a labelled card at polygon IoU ≥ 0.5. Matched crops are identified and scored against that card. A labelled card the detector missed is a miss end to end (`rank` -1). A detection that matches no card is logged with an empty `true_id`, as a negative for the `confident` flag. There is also one frame row with cards found and the detect / identify / total time. With identifier `None`, only the detector is scored.
-
-**Startup latency:** `meta["startup"]` holds `load_ms` (building the model: weights, index, ONNX sessions) and `first_call_ms` (the cold first inference, before warm-up). Pipelines log both for the detector and the identifier. The script pays the one-off process costs before timing anything. It imports torch, faiss, transformers' model code and scipy's FFT (which imagehash imports on pHash's first call), creates the GPU context, and runs a matmul and a conv in FP32 and FP16. Without that, the first GPU model to load was charged ~15 s for CUDA setup and the next ~3 s for cuBLAS / cuDNN, whichever model it was. With it, startup no longer depends on load order (`dinov3` ~0.3–0.4 s, `radio` ~0.9–1 s, `yolo_obb` ~0.16 s load + ~0.9 s first frame). These are the model's own costs, not what a user waits for when an app starts; that is `04b_measure_startup.py`'s job (§7.7).
-
-**How it is fair:** every model gets the same inputs in the same order. Each run starts with `runtime.warmup_frames` untimed passes (`--warmup` overrides). `StageTimer` syncs the models' GPUs before and after each stage. Models are built one at a time, and `clear_memory` runs before the next one loads. Each sweep crop's random draws (tilt axis, glare position, covering shape) depend on the crop, not the level, so going up a level changes only the strength. Sweeps are applied when a crop is loaded, so a long sweep list holds no images in memory.
-
-**Metrics** (`metrics.py`):
-
-- `identification_summary`: Top-1 / Top-5 by id (exact printing) and by name (any reprint), plus the `confident` flag's coverage, precision and recall.
-- `fp_confident` (pipelines): the share of false detections (boxes matching no labelled card) that the identifier still called confident. `n_negatives` is how many there were, so you can tell whether the share means anything.
-- **Error bars** (`bootstrap_ci`): every `*_lo` / `*_hi` column is the middle 95% of 1,000 resamples of the scored rows, with a fixed seed so tables are reproducible. Pipelines and detectors resample whole scenes, since cards in one scene aren't independent; `exhaustive.csv`'s `top1_diff` resamples the crops both versions saw (a paired comparison); `corruptions.csv` refits the regression on each resample. They're calculated from the raw logs, so `--summarize-only` adds them to older runs.
-- `shortlist_recall` (`sift` / `orb`): the identifier now logs its shortlist, and the harness the true card's place in it (`shortlist_rank`). Splits each miss into "never shortlisted" and "shortlisted but RANSAC picked another card". Needs a run made after this change.
-- Median and p95 ms, and FPS.
-- `size_orientation_summary` (pipelines): the harness logs each labelled card's height in the frame (`card_height_px`, from its labelled outline) and, for found cards, how the detector's crop is turned against the printed card (`orientation`, clockwise quarter turns from `crop_rotation`; 02b's manifest stores each card's corners as printed). Splits Top-1 by height band and by upright vs. turned crops.
-- `detection_summary`: precision, recall, mean IoU of found cards, the share of card-free frames with any detection, and median and p95 detect ms.
-- `.meta.json`: holds the peak GPU memory (CUDA peak; MPS current driver memory), startup times, hardware, git commit and the `benchmark.yaml` used.
-
-**From Python**, without the script:
-
-```python
-from src.utils.db import CardDatabase
-from src.evaluation.harness import Harness, load_corrupted_cards, load_scenes, sweep
-
-db = CardDatabase()
-h = Harness(db)
-crops = load_corrupted_cards(db)
-runs = h.run_identifiers(["phash", "dinov3"],
-                         {"plain": crops, "blur15": list(sweep(crops, "blur", 15))})  # one load each
-runs += h.run_pipelines(["yolo_obb"], [None, "dinov3"], load_scenes(db, "test"))
-for r in runs: r.save()
-```
-
-<a id="sec-7-6"></a>
-
-### 7.6 Results: full run vs. smoke run
-
-**Full run:** `20261212_223630` (2026-12-12 22:36 → 2026-12-13 02:17, about 3 h 41 min; git `3c2ee84`, NMS IoU 0.70; RTX 3060 Ti 8 GB, Windows 11, torch 2.15 + CUDA 13.2). Default arguments: 102 runs, every identifier on all 2,000 crops (the two `*_exhaustive` baselines on the first 100), all four sweeps, and both detectors × `{none, phash, orb, dinov3}` on all 1,500 test scenes (14,338 labelled cards). Tables: `results/summary_tables/20261212_223630/`; charts: `results/figures/20261212_223630/`. Square brackets are 95% bootstrap ranges (§7.5).
-
-It replaces the first full run, `20261208_160447` (git `1ae604f`, NMS IoU 0.45, `--identifiers live`, before error bars, shortlist recall and Top-5 sweeps existed). Identifier accuracy is identical to 3 decimals between the two runs (same crops, deterministic models). Warm latencies are 3–25% lower in the new run, and the pipelines changed because `yolo_obb` recall went from 93.0% to 99.6% (§5).
-
-**Smoke run:** 2026-12-08, 30 crops, 10 scenes, blur sweep only, warm-up 3. Its log folder is gone, so the smoke figures below are the rounded ones recorded at the time. "—" means it wasn't recorded.
-
-#### Identifiers on the plain crops
-
-| Identifier | Smoke Top-1 | Full Top-1 (n=2,000) | Full Top-5 | Full name Top-1 | Smoke median ms | Full median (p95) ms | Full `confident` coverage / precision |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `sift` | 97% | **97.7%** [96.9, 98.3] | 99.8% | 99.8% | 103 | 95 (183) | 100% / 97.7% |
-| `orb` | 93% | 94.5% [93.4, 95.5] | 98.9% | 99.4% | 30 | 29 (78) | 99.95% / 94.5% |
-| `dinov3` (GPU) | 90% | 89.0% [87.7, 90.4] | 97.6% | 96.7% | 12 | 11.4 (12.5) | 79% / 92.5% |
-| `dinov3_cpu` | 90% | 89.0% [87.7, 90.4] | 97.6% | 96.7% | 37 | 36 (40) | 79% / 92.5% |
-| `radio_cpu` | 80% | 85.4% [83.8, 86.9] | 97.1% | 95.4% | 296 | 267 (324) | 72% / 88.6% |
-| `radio` (GPU) | 73% | 85.3% [83.7, 86.8] | 97.1% | 95.4% | 13 | 12.2 (12.4) | 72% / 88.5% |
-| `ocr` | 63% | 60.8% [58.8, 63.1] | 64.9% | 75.6% | 112 | 98 (222) | 71% / 79.3% |
-| `phash` | 67% | 59.1% [57.0, 61.1] | 73.9% | 63.5% | 0.9 | 0.87 (0.90) | 90% / 64.7% |
-| `sift_exhaustive` (n=100) | — | 95% [90, 99] | 100% | 98% | — | 18,249 (47,649) | 100% / 95% |
-| `orb_exhaustive` (n=100) | — | 92% [86, 97] | 100% | 100% | — | 6,158 (14,009) | 100% / 92% |
-
-With 2,000 crops the error bars are about ±1 point, so every gap in the ranking is real except `dinov3` vs. `dinov3_cpu` and `radio` vs. `radio_cpu`, which are the same model. On 100 crops (`*_exhaustive`) they are ±4–6 points.
-
-#### Top-5: how often the right card is among the first five
-
-Top-5 is far higher than Top-1 for the embeddings (`dinov3` 89.0 → 97.6%, `radio` 85.3 → 97.1%) and for `phash` (59.1 → 73.9%), and barely higher for `sift` (97.7 → 99.8%), `orb` (94.5 → 98.9%) and `ocr` (60.8 → 64.9%). So the embeddings nearly always rank the right card near the top; most of their misses are a reprint or a look-alike placed first, which matches their name Top-1 (96.7% / 95.4%). A second check over just the top five (for example RANSAC on `dinov3`'s five) would recover most of them. `ocr` misses are not near misses: when it reads the name wrong, the right card is usually not in its list at all. Under the sweeps (`sweeps_top5.csv`) the embeddings keep Top-5 at or above 92% at every level, including occlusion 0.3 (`dinov3` 92.2%).
-
-#### Shortlist vs. exhaustive (`sift` / `orb`)
-
-`sift` and `orb` first vote over a FAISS index of every card's descriptors and keep a shortlist; only those cards get the ratio test and RANSAC. The `*_exhaustive` baselines skip the shortlist and verify against every card (`exhaustive.csv`, the same 100 crops):
-
-| Shortlist | Top-1 shortlist → exhaustive | Difference | Same Top-1 card | Only exhaustive right / only shortlist right | Median ms shortlist → exhaustive | Speed-up |
-| --- | --- | --- | --- | --- | --- | --- |
-| `orb` | 91% → 92% | +1 [0, +3] point | 99% | 1 / 0 | 27 → 6,158 | **232×** |
-| `sift` | 95% → 95% | 0 [0, 0] | 98% | 0 / 0 | 99 → 18,249 | **184×** |
-
-**The shortlist costs at most one card in a hundred and is about 200× faster.** `exhaustive.csv` first showed `same_top1` 0.0 for `orb`: a bug in building the table, not a result. One `orb` crop returned no card, so its `top1_id` column was read as float (`128.0`), and `04a_run_benchmark.py` compared ids as strings. It now compares them as numbers, and the 2026-12-12 table was corrected by hand to the value recomputed from the raw logs (99/100).
-
-**Shortlist recall** (`identifiers.csv`, all 2,000 crops): the right card is in the shortlist for 99.8% of crops with `sift` and 99.0% with `orb`. Splitting the misses (`shortlist_misses` chart):
-
-| | Right | Wrong, never shortlisted | Wrong, shortlisted but RANSAC picked another card |
-| --- | --- | --- | --- |
-| `sift` | 97.7% | 0.2% | 2.2% |
-| `orb` | 94.5% | 1.1% | 4.5% |
-
-So the shortlist is not where these identifiers fail. 82% (`orb`) to 94% (`sift`) of the misses happen in verification, mostly a reprint with the same art winning RANSAC; name Top-1 is 99.8% / 99.4%. A bigger shortlist would not help. Better tie-breaking between printings (set symbol, collector number) would.
-
-#### Blur sweep (Top-1 at blur 0 → 15)
-
-| Identifier | Smoke | Full |
-| --- | --- | --- |
-| `sift` | 97 → 83% | 97.7 → 91.5% |
-| `orb` | 93 → 77% | 94.5 → 84.0% |
-| `dinov3` | held steady | 89.0 → 87.1% |
-| `radio` | held steady | 85.3 → 75.9% |
-| `ocr` | 63 → 13% | 60.8 → 10.7% |
-| `phash` | — | 59.1 → 58.9% |
-
-#### Detectors and pipelines on the scenes
-
-| Run | Smoke | Full |
-| --- | --- | --- |
-| `yolo_obb` recall / median detect ms | 91% / ~65 | **99.6%** [99.5, 99.7] / 53 (precision 99.9%, mean IoU 0.94, no detections on the 77 card-free scenes) |
-| `classical` recall / median detect ms | 13% / ~13 | 9.8% [9.1, 10.4] / 14 (precision 82.7%) |
-| `yolo_obb + orb` end-to-end Top-1 / median (p95) ms per frame | 68% / ~350 | **58.3%** [56.2, 60.5] / 236 (909) |
-| `yolo_obb + dinov3` | 50% / ~220 | 41.0% [39.5, 42.4] / 154 (299) |
-| `yolo_obb + phash` | — | 17.4% [16.7, 18.0] / 62 (116) |
-| `classical + orb` | — | 7.0% [6.4, 7.5] / 26 (113) |
-| `classical + dinov3` | — | 5.6% [5.2, 6.1] / 26 (63) |
-| `classical + phash` | — | 2.3% [2.1, 2.6] / 15 (26) |
-
-End-to-end Top-5 (found **and** the right card in the first five): `yolo_obb + orb` 61.9%, `+ dinov3` 53.8%, `+ phash` 23.3%. The jump for `dinov3` (+12.8 points) is again its near misses.
-
-**What changed from smoke to full:**
-
-- **The ranking held.** `sift` > `orb` > `dinov3` > `radio` > `ocr` ≈ `phash` on the crops, and `yolo_obb + orb` is still the best pipeline. Most identifier figures moved by 1–3 points. The exceptions were the ones 30 crops couldn't pin down: `radio` +12 points, `phash` −8.
-- **The smoke run was too optimistic about the pipelines.** End-to-end Top-1 dropped about 9–10 points on the full scene set (`yolo_obb + orb` 68 → 58.3%, `+ dinov3` 50 → 41.0%).
-- **The blur sweep was more forgiving at scale.** `sift` lost 6 points at blur 15, not 14; `orb` lost 10, not 16. `radio` was not steady: it lost 9 points.
-
-**What the full run shows:**
-
-- **Crops from scenes are much harder than the 03c crops.** The same identifier on cards `yolo_obb` found scores far lower (`found_top1`): `orb` 94.5 → 58.5%, `dinov3` 89.0 → 41.1%, `phash` 59.1 → 17.5%. With recall now 99.6%, the detector finds almost every card; identifying the detected crop is the bottleneck. That points at the crop itself: overlap masking, cards partly covered, and the rectification. This is the biggest gap in the pipeline. The cards NMS IoU 0.70 now recovers are mostly heavily covered ones, so `found_top1` dipped slightly (`orb` 59.7 → 58.5%) while end-to-end Top-1 rose (55.5 → 58.3%).
-- **Card size and orientation explain most of the gap** (`pipelines.csv` size / orientation columns, backfilled into this run on 2026-12-13 by re-running only the detectors: the matches were identical). Top-1 on cards `yolo_obb` found, by the card's height in the frame:
-
-  | Card height | Cards scanned | `orb` | `dinov3` | `phash` |
-  | --- | --- | --- | --- | --- |
-  | < 150 px | 7,520 (53%) | 44.6% | 29.0% | 18.0% |
-  | 150–190 px | 2,786 (20%) | 64.1% | 47.2% | 19.1% |
-  | 190–300 px | 3,376 (24%) | 79.4% | 58.9% | 16.1% |
-  | 300+ px | 600 (4%) | **89.0%** | 64.7% | 11.2% |
-
-  The 02b scenes are 1,024 px on the long side with up to 20 cards, so half the cards are under 150 px tall (the 03c crops are 503 px). At 300+ px, `orb` is close to its 94.5% on the 03c crops. And `warp_card` picks a crop's top edge from the box's geometry, not the card's content, so **49% of `yolo_obb`'s crops come out turned (almost all upside down)**. `orb` doesn't mind (58.7% upright vs. 58.4% turned), but `dinov3` drops from 56.0% to 26.7% and `phash` from 35.4% to 0%. That is also why `dinov3` and `phash` gain little from bigger cards in the table above: half of every band is upside down. Opponents' cards on a real table are upside down too, so this is not only a test-set effect.
-- **Many embedding misses are the wrong printing of the right card.** `dinov3` gets the name right 96.7% of the time but the exact printing only 89.0%. `radio` is 95.4% vs. 85.3%.
-- **The sweeps (full run, Top-1 at the strongest level):**
-
-  | Identifier | Plain | Blur 15 | Tilt 35° | Glare 0.6 | Occlusion 0.3 |
-  | --- | --- | --- | --- | --- | --- |
-  | `sift` | 97.7% | 91.5% | 97.5% | 97.8% | 96.2% |
-  | `orb` | 94.5% | 84.0% | 93.8% | 91.0% | 92.0% |
-  | `dinov3` | 89.0% | 87.1% | 88.3% | 88.3% | 81.3% |
-  | `radio` | 85.3% | 75.9% | 84.5% | 84.9% | 72.7% |
-  | `ocr` | 60.8% | 10.7% | 57.0% | 59.3% | 42.6% |
-  | `phash` | 59.1% | 58.9% | 58.9% | 38.9% | 7.3% |
-
-  Tilt barely matters to anything at these levels. `sift` is the most robust overall. `dinov3` loses the least to blur. `phash` falls apart once any part of the card is covered, and `ocr` once it is blurred. The `sweeps_top1` / `sweeps_top5` charts draw the 95% ranges as bands; at n=2,000 they are about ±1–2 points, so a drop of 2 points or less (all of tilt, `sift` under glare) is within noise.
-- **The `confident` flag:** `sift` and `orb` flag nearly everything, so their precision is just their accuracy. `dinov3` is pickier (79% coverage, 92.5% precision). In the pipelines, `dinov3` was never confident on a false detection (`fp_confident` 0.0), against 0.10 for `orb` and 0.15 for `phash` with `yolo_obb` (only ~20 false detections, so these shares are rough).
-- **The CPU baselines score the same as the GPU models** (`dinov3_cpu` matched exactly; `radio_cpu` was within 0.1 point), at 3.2× (`dinov3`) and 22× (`radio`) the time.
-- **`classical` is not usable on these scenes:** 9.8% recall, and it fires on 3.9% of the card-free frames. When it does find a card, the crop identifies better than `yolo_obb`'s (`orb` 71% vs. 58.5%), probably because it only finds clean, uncovered cards.
-- **Startup (warm process):** `yolo_obb` 0.26 s load + 1.11 s first frame. `radio` is the slowest identifier to load (1.34 s), then `sift` (0.94 s, its 500 MB index). `phash` loads in 12 ms. The `*_exhaustive` first calls are 11 s (`orb`) and 42 s (`sift`).
-- **Peak GPU memory:** `dinov3` 94 MiB, `radio` 396 MiB, `yolo_obb` 20 MiB, `yolo_obb + dinov3` 104 MiB.
-
-<a id="sec-7-7"></a>
-
-### 7.7 Cold startup and RAM (`04b_measure_startup.py`)
-
-`04a` deliberately hides the one-off costs (§7.5). `04b` measures them: every measurement is a new Python process that loads exactly one model, with nothing imported or set up ahead.
-
-```text
-python scripts/04b_measure_startup.py                                 # live identifiers + both detectors, 5 repeats
-python scripts/04b_measure_startup.py --models dinov3,dinov3_cpu --repeats 10
-python scripts/04b_measure_startup.py --between-runs "<command that empties the file cache>"
-```
-
-**Stages timed in each child** (GPU synced): `interpreter_ms` (process creation → script start, from `psutil`), `import_ms` (src + harness: torch, OpenCV, pandas), `device_init_ms` (GPU models: CUDA / MPS context), `db_ms` (identifiers: SQLite catalog), `load_ms` (the model's own imports, weights, index), `first_call_ms` (cold first inference), then `warm_median_ms` over `--warm-calls` more calls on the same input. `startup_ms` is script start → first result; `process_ms` adds the interpreter.
-
-**Memory:** resident RAM (`psutil`) before and after each stage and the process peak, plus GPU memory resident after load and its peak. `ram_model_mb` is what the model added on top of the shared imports.
-
-**Fairness:** repeats run in a new shuffled order each round. By default every model is first run once and thrown away, so all counted runs see the same **warm** disk cache. For truly cold reads, `--between-runs` runs a command before every child (Windows: RAMMap `-Ew`, needs admin; Linux: `drop_caches`; macOS: `purge`) and turns that priming off. The cache state is recorded in every row.
-
-**Output:** `startup_cold.csv` (one row per child), `startup_cold_summary.csv` (median, min and max per model; for `dinov3` / `radio`, the extra startup over the `*_cpu` twin, the time saved per card and `breakeven_cards`, the number of cards after which the GPU has paid for its slower start) and `startup_cold.json` (arguments, hardware, git commit).
-
-**Full run:** `startup_20261213_021713` (2026-12-13, right after the 04a run; git `3c2ee84`; the default 10 live models × 5 counted repeats, 60 children with the primes; warm file cache). Tables: `results/summary_tables/startup_20261213_021713/`; charts `startup_cold` and `memory_cold` in `results/figures/20261212_223630/`. Medians of 5; the min–max range is narrow (under 0.13 s for every model except `radio`, 0.21 s).
-
-| Model | Device | Imports | Device init | `load_ms` | First call | **Startup** (min–max) | RAM added by the model | Peak RAM | Peak GPU |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `classical` | CPU | 2.15 s | — | 1 ms | 39 ms | **2.19 s** (2.17–2.23) | 20 MB | 621 MB | — |
-| `phash` | CPU | 2.13 s | — | 16 ms | 202 ms | 2.35 s (2.35–2.38) | 24 MB | 616 MB | — |
-| `orb` | CPU | 2.14 s | — | 156 ms | 213 ms | 2.51 s (2.50–2.54) | 302 MB | 894 MB | — |
-| `ocr` | CPU | 2.16 s | — | 440 ms | 245 ms | 2.84 s (2.80–2.87) | 91 MB | 710 MB | — |
-| `sift` | CPU | 2.16 s | — | 558 ms | 166 ms | 2.90 s (2.85–2.98) | 1,152 MB | 1,774 MB | — |
-| `yolo_obb` | GPU | 2.15 s | 87 ms | 182 ms | 2.39 s | 4.82 s (4.79–4.83) | 1,084 MB | 1,794 MB | 41 MB |
-| `dinov3_cpu` | CPU | 2.14 s | — | 3.56 s | 40 ms | 5.76 s (5.75–5.80) | 293 MB | 885 MB | — |
-| `dinov3` | GPU | 2.16 s | 86 ms | 3.60 s | 196 ms | 6.04 s (6.01–6.07) | 591 MB | 1,299 MB | 94 MB |
-| `radio_cpu` | CPU | 2.14 s | — | 3.99 s | 240 ms | 6.39 s (6.38–6.42) | 700 MB | 1,596 MB | — |
-| `radio` | GPU | 2.14 s | 88 ms | 4.06 s | 157 ms | 6.46 s (6.43–6.64) | 885 MB | 1,714 MB | 396 MB |
-
-`Startup` is script start → first result; the interpreter adds another ~51 ms before that for every model (`process_ms`).
-
-**What it shows:**
-
-- **The shared imports dominate the fast models.** Every child spends ~2.15 s importing `src` and the harness (torch, OpenCV, pandas) before any model code runs. For `classical`, `phash` and `orb` that is 85–98% of the startup; the models themselves are ready in 0.04–0.37 s.
-- **The embeddings' cost is importing transformers, not the GPU.** `dinov3` and `dinov3_cpu` both spend ~3.6 s in `load_ms`, `radio` and `radio_cpu` ~4.0 s, mostly importing transformers (and RADIO's remote code); the CPU and GPU variants differ by under 0.1 s here.
-- **CUDA context setup is cheap (~87 ms); the GPU's real cost is the first call.** `yolo_obb`'s first frame takes 2.39 s against 13 ms warm in the same child, which makes it the slowest-starting detector by far. `dinov3`'s first call is 196 ms on the GPU vs. 40 ms on the CPU.
-- **When the GPU pays for its slower start** (`breakeven_cards`): `dinov3` starts 0.29 s later than `dinov3_cpu` and saves 24.3 ms per card, so it is ahead after **12 cards** (2–3 frames of a 5-card table). `radio` starts only 65 ms later than `radio_cpu` and saves 247 ms per card: ahead after the **first card**. On a GPU machine the GPU path is always the right live choice.
-- **RAM:** every process starts at ~600 MB after the shared imports. `sift` adds the most (1.15 GB: its keypoint index is unpickled in full), then `yolo_obb` (1.08 GB, Ultralytics plus the CUDA libraries), `radio` (0.89 GB) and `orb` (0.30 GB). The GPU path costs RAM too: `dinov3` adds 591 MB vs. 293 MB on the CPU. GPU memory is small for every model; `radio` peaks highest at 396 MB.
-- **Warm latency here is not the benchmark's.** The 20 warm calls each child makes run on a single input right after a cold start, so CPU feature matchers read slower than in `04a` (`orb` 106 vs. 29 ms, `sift` 158 vs. 95 ms) while the GPU models agree (`dinov3` 11.4 ms in both). Use `04a` (§7.6) for steady-state latency and `04b` for startup and RAM.
-
-The file cache was warm (primed) for every counted run, so these are the startups of a second launch. A run with the cache emptied between children (`--between-runs`, RAMMap needs admin) is still to do (§9).
-
----
-
-<a id="sec-8"></a>
-
-## 8. Live use (`03b_live_sandbox.py`)
-
-```text
-python scripts/03b_live_sandbox.py --mode full                                # yolo_obb + every identifier side by side (§8.1)
-python scripts/03b_live_sandbox.py --mode identifier                          # every identifier side by side
-python scripts/03b_live_sandbox.py --mode detector                            # yolo_obb
-python scripts/03b_live_sandbox.py --mode detector   --detector classical
-python scripts/03b_live_sandbox.py --mode identifier --identifier dinov3       # one identifier
-python scripts/03b_live_sandbox.py --mode identifier --identifier dinov3_cpu   # same, forced onto the CPU
-python scripts/03b_live_sandbox.py --mode full       --detector classical --identifier orb
-python scripts/03b_live_sandbox.py --mode full       --image tests/images
-```
-
-**Modes:**
-
-- `detector` outlines each card and shows a strip of its rectified crops.
-- `identifier` identifies whatever is inside the yellow on-screen guide. A second window shows the crop (with the OCR title box for `ocr`) and a panel with the latest pass time, the OCR text, and the top-k names, ids and scores. Top-1 is green when confident and orange otherwise.
-- `full` labels each detected card with its Top-1 name and score, and shows detector and last-pass timing.
-
-**How it runs:**
-
-- A `FrameGrabber` thread keeps only the newest camera frame, so lag doesn't build up.
-- The camera uses MJPG at 30 fps. On Windows/DirectShow, MJPG must be requested *after* the resolution, or the camera falls back to YUY2 at ~2 fps.
-- Identification runs in a separate process (`BackgroundIdentifier`); OCR is limited to half the cores. A new pass starts at most every 0.2 s, and only after the last one finishes. `dinov3` / `radio` use the GPU from that process too: it imports `src` first, so it gets the same device choice and MPS fallback.
-- In `full` mode, labels follow the nearest card within 150 px between passes.
-
-| Identifier | One pass over 5 cards | Label refresh with 5 cards |
-| --- | --- | --- |
-| `phash` | ~6 ms | every 0.2 s (the interval cap) |
-| `dinov3` / `radio` (GPU) | ~60 ms | every 0.2 s (the interval cap), plus a few seconds at start-up |
-| `dinov3_cpu` | ~190 ms | ~every 0.2–0.25 s (plus ~5 s at start-up) |
-| `orb` | ~190 ms | ~every 0.2–0.3 s |
-| `sift` | ~600 ms | ~every 0.6 s |
-| `ocr` | ~700 ms | ~every 0.7 s |
-| `radio_cpu` | ~1.9 s | ~every 2 s |
-| `*_exhaustive` | 40 s – 2 min | not usable live |
-
-**Card size matters most.** Keep each card at least ~300 px tall in a 1080p frame (about a quarter of the frame height). Below ~220 px, OCR loses the version line and pHash becomes sensitive to the detector's crop edges.
-
-<a id="sec-8-1"></a>
-
-### 8.1 Comparing identifiers live (the default)
-
-Without `--identifier`, the sandbox loads every identifier except the `*_exhaustive` baselines, whose passes take 40 s to 2 min: `ocr`, `phash`, `sift`, `orb`, `dinov3`, `radio`, `dinov3_cpu` and `radio_cpu`. It runs them all on the same crops, so you can see what each one reads and how long it takes on real camera footage.
-
-**What it shows:**
-
-- `identifier` mode: next to the crop, a table with one row per identifier: its latest pass time (ms) and its Top-1 name and score, green when confident and orange with "?" when not. Below the table are an **agreement** line (the most common Top-1 and how many identifiers voted for it, green when it is a majority) and the raw OCR text. The crop shows the OCR title box, because `ocr` is in the set.
-- `full` mode: the camera view numbers each detected card. A second window has one row per identifier, a `ms/pass` column (one pass over every card), one column per card number, and an agreement row per card.
-- With `--image`, each identifier runs in turn on every image, and its result and time are also printed to the console.
-
-**How it runs:**
-
-- All identifiers share the one background process and **take turns**: each pass runs one identifier over the newest crop(s). No two identifiers run at once, so each one's time is measured without the others competing for the CPU or GPU, and the numbers are comparable to §7.3. The time is measured inside the worker around the `identify()` calls only, so it leaves out the cost of moving crops between processes.
-- The pass-start cap is divided by the number of identifiers (0.2 s ÷ 8 = 25 ms), so in practice the next pass starts as soon as the previous one finishes. Each identifier's labels refresh **once per full rotation**: about the sum of all eight pass times. That is ~0.7 s with one card and ~3.7 s with five, because `radio_cpu` alone takes ~1.9 s for five cards.
-- Each identifier's **first** reading includes its warm-up: in one run, `dinov3` read 252 ms the first time and 19 ms after that, and `ocr` read 394 ms, then 74 ms. Wait one rotation before you read the times.
-- If an identifier fails to load (for example, its index is missing) or fails during a pass, it is dropped from the rotation and its row reads "unavailable (see console)". The others keep running. With a single `--identifier`, a failure still exits, as before.
-- Start-up loads all eight models and indices (several seconds; ~0.7 GB of index files plus ~0.5 GB of models, and the `_cpu` variants reuse the same files). Rows read "waiting for first pass" until each identifier has run once.
-
-Use it to spot which identifiers disagree on real footage, and to see the GPU and CPU timings side by side. It is not a benchmark: there is no ground truth, and the times are single passes rather than medians. Scored comparisons belong in `04a_run_benchmark.py` (§7.5).
-
----
-
-<a id="sec-9"></a>
-
-## 9. Not done yet
-
-- Closing the gap between crop accuracy and pipeline accuracy (§7.6): `orb` gets 94.5% Top-1 on the 03c crops but only 58.5% on the cards `yolo_obb` finds in scenes, even with detector recall at 99.6%. Next step: look at the crops the detector produces (masking of overlapping cards, rectification, covered cards).
-- Orientation: `phash` / `dinov3` (and `radio`) score 0% / 27% on upside-down crops (§7.6). Try both the crop and its 180° turn and keep the better match, or decide the card's up direction before identifying.
-- Printing tie-breaks for `sift` / `orb` and a re-check of the embeddings' top five (§7.6): most remaining crop misses are a reprint or look-alike ranked first, not a card missing from the shortlist.
-- A `04b_measure_startup.py` run with the file cache emptied between children (§7.7); the full warm-cache run is done.
-
-Optional, out of scope for now:
-
-- `03a_capture_video.py` (empty) and real captures with ground truth. `data/eval_captures/` is empty, so nothing has been measured on real footage yet.
-- Confidence on cards missing from the catalog (an unknown card should not come back confident).
-- Running the test suite and the GPU timings on the Apple Silicon MacBook (MPS). The MPS path is covered by tests with faked backends, but not yet on real hardware.
-
-Dropped: batching every card in a frame into one `dinov3` / `radio` forward pass.
-````
-
-### `FOLDER_STRUCTURE.md`
-
-````markdown
-# Visionborn Project Directory Structure
-
-```text
-Visionborn/
-├── configs/                  # YAML run parameters (loaded by src/utils/config.py)
-│   ├── paths.yaml            # DB, images, indices, model weights & results paths
-│   ├── camera.yaml           # Rectification size, OCR regions & USB / iPhone 16 capture settings
-│   ├── benchmark.yaml        # Runtime, detector & identifier hyperparameters + corruption sweeps
-│   ├── corruption.yaml       # Corruptions shared by 02b scenes & 03c crops (covering, sleeves, glare, lighting, camera)
-│   ├── generate.yaml         # Synthetic dataset sizes, seeds & scene composition (02b scenes, 03c crops)
-│   └── train.yaml            # 02c YOLO-OBB training: epochs, patience, batch, workers & augmentation
-│
-├── data/                     # Datasets & lookup artifacts (git-ignored except allCards.json & backgrounds/)
-│   ├── allCards.json         # Raw LorcanaJSON card catalog (source for DB, tracked)
-│   ├── images/               # Reference card scans, one folder per set (set1/, promo1/, ...)
-│   ├── lorcana_cards.db      # SQLite 3 `cards` table (id, simple_name, image_path)
-│   ├── indices/              # Precomputed lookup indices (scripts/02a_build_indices.py)
-│   │   ├── phash_table.npz   # Card ids + 64-bit pHash bits + hash_size
-│   │   ├── sift.pkl          # Per-card SIFT keypoints & descriptors (RANSAC verification)
-│   │   ├── sift.faiss        # Global IVF index of all SIFT descriptors (shortlist voting)
-│   │   ├── sift.ids.npy      # Card id for each row of sift.faiss
-│   │   ├── orb.pkl           # Per-card ORB keypoints & descriptors (RANSAC verification)
-│   │   ├── orb.faiss         # Global binary IVF index of all ORB descriptors
-│   │   ├── orb.ids.npy       # Card id for each row of orb.faiss
-│   │   ├── dinov3.faiss      # L2-normalized 384-d DINOv3 embeddings (exact inner product)
-│   │   ├── dinov3.ids.npy    # Card id for each row of dinov3.faiss
-│   │   ├── dinov3.meta.json  # Model, input size & embedding dim the index was built with
-│   │   ├── radio.faiss       # L2-normalized 2304-d RADIO embeddings (exact inner product)
-│   │   ├── radio.ids.npy     # Card id for each row of radio.faiss
-│   │   └── radio.meta.json   # Model, input size & embedding dim the index was built with
-│   ├── backgrounds/          # Optional card-free table / playmat photos for 02b's scenes
-│   ├── generated_images/     # Synthetic datasets
-│   │   ├── yolo_obb_dataset/ # 02b: train/, val/ & test/ (images + OBB labels), lorcana_obb.yaml, preview/
-│   │   └── corrupted_cards/  # 03c: corrupted card crops + labels.csv, for identifier tests
-│   └── eval_captures/        # Ground-truth tabletop video feeds (empty so far)
-│       ├── usb_webcam_1080p/ # Recordings + ground-truth JSONs
-│       └── iphone_16/        # Recordings + ground-truth JSONs
-│
-├── models/                   # Local model weights (git-ignored except the .onnx & .pt files)
-│   ├── best.pt               # Lorcana YOLO26 OBB detector from 02c (paths.yaml yolo_obb_weights)
-│   ├── det.onnx              # RapidOCR text detection model
-│   ├── cls.onnx              # RapidOCR text angle classification model
-│   ├── rec.onnx              # RapidOCR text recognition model
-│   ├── dinov3/               # DINOv3 ViT-S/16 trading-card embedder (HF transformers, 384-d)
-│   └── radio/                # NVlabs RADIOv2.5-B checkpoint + its remote-code modules
-│
-├── scripts/                  # CLI entry points (run in order)
-│   ├── 01_ingest_catalog.py  # Parse allCards.json -> SQLite DB & download images/
-│   ├── 02a_build_indices.py  # Precompute pHash, SIFT, ORB, DINOv3 & RADIO indices
-│   ├── 02b_generate_detector_scenes.py # Synthetic Lorcana scenes -> YOLO-OBB train/val/test dataset
-│   ├── 02c_train_yolo_obb.py # Train YOLO26 OBB on that dataset -> models/best.pt
-│   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips + ground truth (empty, optional)
-│   ├── 03b_live_sandbox.py   # Live camera / still-image debugger for detectors & identifiers
-│   ├── 03c_generate_corrupted_cards.py  # Corrupted card crops for identifier-only tests
-│   ├── 04a_run_benchmark.py  # Benchmark identifiers (+ sweeps) and detector x identifier pipelines: startup, latency, accuracy, per-corruption Top-1
-│   ├── 04b_measure_startup.py # Cold startup & RAM per model, each in a fresh process, repeated (CPU vs. GPU)
-│   └── 05_generate_plots.py  # Charts from 04a & 04b: accuracy (Top-1/5), latency, sweeps, start-up, memory
-│
-├── src/                      # Core modular Python package
-│   ├── __init__.py           # Sets the MPS fallback & fixes the macOS OpenMP clash before torch loads
-│   ├── _openmp.py            # macOS only: make faiss-cpu share torch's libomp
-│   ├── utils/
-│   │   ├── __init__.py
-│   │   ├── config.py         # Loads configs/*.yaml & resolves paths.yaml entries
-│   │   ├── device.py         # Auto-select CUDA vs. MPS/CPU
-│   │   ├── db.py             # Read-only, in-memory SQLite catalog (id / name -> CardRecord)
-│   │   ├── timer.py          # StageTimer: per-stage latency (ms) with GPU sync, median / p95 / fps
-│   │   └── corruptions.py    # Corruptor: seeded camera damage for 02b / 03c & benchmark sweeps
-│   │
-│   ├── detection/            # Stage 1: Detection & rectification
-│   │   ├── __init__.py
-│   │   ├── base.py           # BaseDetector interface + shared corner ordering & perspective warp
-│   │   ├── classical.py      # CLAHE -> Canny -> Contour filter -> Perspective warp
-│   │   ├── occlusion.py      # Mask the top card out of the crop of a card it overlaps
-│   │   └── yolo_obb.py       # YOLO-OBB inference + angle unskewing
-│   │
-│   ├── identification/       # Stage 2: Extraction & retrieval
-│   │   ├── __init__.py
-│   │   ├── base.py           # BaseIdentifier interface returning ranked Top-k IDs + scores
-│   │   ├── ocr.py            # Name-banner crop -> RapidOCR -> Levenshtein (RapidFuzz) ranking
-│   │   ├── phash.py          # DCT perceptual hash -> Hamming distance search
-│   │   ├── features.py       # SIFT/ORB -> FAISS vote shortlist -> Ratio test -> RANSAC
-│   │   └── foundation.py     # DINOv3 & NVlabs RADIO embeddings -> FAISS cosine search
-│   │
-│   └── evaluation/           # Benchmark harness & metrics
-│       ├── __init__.py
-│       ├── harness.py        # Loads 03c crops / 02b scenes, runs pipelines, logs raw rows; module builders
-│       └── metrics.py        # Top-1/5 (id & name), confidence calibration, detector IoU / precision / recall, latency & GPU memory
-│
-├── tests/                    # Pytest unit tests (Section 6.3.4)
-│   ├── images/               # Sample tabletop photos (test_1-3.jpg)
-│   ├── conftest.py           # Imports src first so the MPS fallback is set before torch loads
-│   ├── test_db.py            # Verify CardDatabase loading, lookups & read-only access
-│   ├── test_device.py        # Verify CUDA -> MPS -> CPU selection, sync, cache clearing & hardware info
-│   ├── test_homography.py    # Verify corner ordering & 4-point perspective unskewing
-│   ├── test_classical.py     # Verify the classical contour detector on synthetic frames (no data needed)
-│   ├── test_occlusion.py     # Verify which of two overlapping cards is on top & how the lower one is masked
-│   ├── test_ocr_crops.py     # Verify title crop alignment per set & OCR accuracy
-│   ├── test_ocr_text.py      # Verify OCR name cleaning, edit distance & ranking (RapidOCR stubbed)
-│   ├── test_indices.py       # Verify Stage 2 indices align 1-to-1 with SQLite ids & fail cleanly when missing
-│   ├── test_corruptions.py   # Verify synthetic degradation transforms
-│   ├── test_synthetic.py     # Verify 02b's synthetic scenes & their OBB labels
-│   ├── test_yolo_detector.py # Score yolo_obb on 02b's held-out test scenes (precision, recall, IoU)
-│   ├── test_evaluation.py    # Verify StageTimer, metrics & harness rows with stand-in models
-│   ├── test_phash.py         # pHash on the real index: 12 reference scans, scores, small & grayscale crops
-│   ├── test_features.py      # SIFT / ORB on the real indices: Top-1, inliers, small & blank crops, exhaustive vs. shortlist
-│   └── test_foundation.py    # DINOv3 / RADIO on the real weights: Top-1, cosine scores, batching, GPU vs. CPU
-│
-├── results/                  # Logged outputs (raw_logs/ & detector_runs/ git-ignored; the rest tracked)
-│   ├── raw_logs/             # 04a / 04b raw per-card, per-frame & per-process rows, one folder per run
-│   ├── summary_tables/       # 04a / 04b summary CSVs (Section 7.5), one folder per run
-│   ├── figures/              # 05's charts, one folder per benchmark run
-│   ├── detector_runs/        # YOLO-OBB training runs from 02c + cached pretrained checkpoint
-│   └── test_ocr_crops/       # name_crops.png montage saved by test_ocr_crops.py
-│
-├── .gitignore                # Excludes .venv, caches, *.db, data/ (but allCards.json & backgrounds/),
-│                             # models/ (but *.onnx & *.pt), bulky results
-├── BREAKDOWN.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
-├── FOLDER_STRUCTURE.md       # This file
-├── FULL_PROJECT.md           # Every tracked text file in one document (generated from `git ls-files`)
-├── PROJECT_DIAGRAM.png       # First architecture diagram (out of date)
-├── PROJECT_DIAGRAM_2.png     # Current architecture diagram
-├── PROMPT_BENCHMARK.md       # Steps for a full benchmark run + doc refresh
-├── SUMMARY.md                # Key results of the latest benchmark run
-├── PLAN.md                   # Personal planning notes (git-ignored)
-├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev group,
-│                             # uv CUDA torch index (Windows), pytest & ruff config
-├── uv.lock                   # Exact versions for every platform (commit it; `uv sync` installs from it)
-└── README.md                 # Project description & uv setup
-```
-````
-
-### `PROMPT_BENCHMARK.md`
-
-```markdown
-# Benchmark run prompt
-
-Run the Visionborn benchmark in order. Don't stop to ask unless something fails.
-
-1. Run `uv run python scripts/04a_run_benchmark.py` in the background and wait for it to finish (about 4 h).
-2. Then run `uv run python scripts/04b_measure_startup.py` (about 15 min). Don't run it at the same time as 04a.
-3. Then run `uv run python scripts/05_generate_plots.py`.
-4. Write a brief summary of the key results to `SUMMARY.md` in the repo root: identifiers.csv, pipelines.csv, exhaustive.csv, startup_cold_summary.csv, the run names and folders, and anything that failed. Keep tool calls and chat output short; the details go in `SUMMARY.md`.
-5. Update the docs with the new results and the current code:
-   - `BREAKDOWN.md`: replace the 2026-12-08 run's numbers with the new run's, fill in §7.7 (cold startup and RAM) from 04b, and add the new findings (exhaustive vs shortlist, shortlist recall, Top-5, error bars). Edit only the sections that change.
-   - `FOLDER_STRUCTURE.md`: make it match the files in the repo.
-   - `FULL_PROJECT.md`: regenerate it with a script from the git-tracked files (`git ls-files`), in the same format as now: a folder tree in a code block, then one `### \`path\`` section per file with a language-tagged code block. Skip binary files, `uv.lock` and `FULL_PROJECT.md` itself. Don't read the files into the conversation; the script writes the file directly.
-6. Draw a new project diagram, `PROJECT_DIAGRAM_2.png` in the repo root, in the style of the existing `PROJECT_DIAGRAM.png`. Do not overwrite or change `PROJECT_DIAGRAM.png`. Open it once at the start and match its look (colours, spacing, fonts, arrow style); it's out of date, so take the boxes and arrows from the lists below, not from the image.
-   - Use matplotlib (Graphviz isn't installed; don't install anything). Put the drawing script in the session scratchpad, not the repo.
-   - Style, as in the original: pale lavender background; rounded, softly shaded groups, each with a small uppercase spaced-out label in its top-left corner; inside them, white rounded boxes with a bold module name on the first line and its file name in monospace underneath; thin purple elbow (right-angle) arrows with short monospace labels; a round "Webcam Player" node at the top.
-   - Groups and boxes, from the current code (check `FOLDER_STRUCTURE.md`):
-     - Data preparation (pink): `01_ingest_catalog.py`, `02a_build_indices.py`, `02b_generate_detector_scenes.py`, `02c_train_yolo_obb.py`, `03c_generate_corrupted_cards.py`, and `03a_capture_video.py` as a dashed, grayed "planned" box (the file is empty for now).
-     - Stage 1 detection (blue): `classical.py`, `yolo_obb.py`, `occlusion.py`, the detector contract `base.py`.
-     - Stage 2 identification (peach): `phash.py`, `ocr.py`, `foundation.py`, `features.py`, the identifier contract `base.py`.
-     - Evaluation benchmark (green): `03b_live_sandbox.py`, `04a_run_benchmark.py`, `04b_measure_startup.py`, `05_generate_plots.py`, `harness.py`, `metrics.py`.
-     - Shared runtime (lavender): `timer.py`, `corruptions.py`, `db.py`, `device.py`, `config.py`.
-   - Arrows, labelled with what happens: the player plays with the webcam into 03b; 03b and 04a use the harness; the harness runs the detectors and identifiers; 04a scores with metrics; 05 draws charts from 04a's and 04b's tables; 04b measures each model's cold start; detectors and identifiers implement their contract; 01 creates the catalog, 02a builds indices, 02b generates scenes, 02c trains YOLO-OBB on them, 03c degrades crops, 03a (planned, dashed arrow) records real evaluation clips; modules use the catalog, device selection and config.
-   - Keep it readable: place the groups so arrows cross as little as possible, and leave space for labels. Render it at about 300 dpi, look at it once, fix overlapping text or arrows, and stop after at most two rounds of fixes.
-```
-
 ### `pyproject.toml`
 
 ```toml
@@ -1485,34 +274,6 @@ ignore = ["E501", "E731", "E741", "B905"]
 [tool.ruff.lint.isort]
 known-first-party = ["src"]
 ```
-
-### `README.md`
-
-````markdown
-# Visionborn
-
-Visionborn is a Computer Vision assisted tool for identifying Lorcana cards during webcam gameplay.
-
-## Setup
-
-Requires [uv](https://docs.astral.sh/uv/) (Windows: `winget install astral-sh.uv`, macOS: `brew install uv`).
-
-```sh
-uv python install 3.14   # only if Python 3.14 isn't installed yet
-uv sync                  # creates .venv and installs everything from uv.lock (incl. pytest, ruff)
-```
-
-The same command works on both machines:
-
-- **Windows + NVIDIA:** torch/torchvision come from the PyTorch `cu132` index (set in `pyproject.toml` under `[tool.uv.sources]`).
-- **macOS (Apple Silicon):** torch comes from PyPI, which includes MPS acceleration.
-
-Check the GPU build with `uv run python -c "import torch; print(torch.cuda.is_available())"`.
-
-Run things with `uv run` (e.g. `uv run python scripts/02a_build_indices.py`, `uv run pytest`) or activate `.venv` as usual. Add dependencies with `uv add <package>` rather than `pip install`, since `uv sync` removes packages that aren't in `pyproject.toml`.
-
-Lint with `uv run ruff check .` (`--fix` for import order and unused imports). The rules live in `pyproject.toml` under `[tool.ruff]`; in files that must import `src` before anything else, a `# isort: split` line keeps it there.
-````
 
 ### `configs/benchmark.yaml`
 
@@ -2233,6 +994,645 @@ orb,0.9445,0.9325,0.9245,0.901,0.84,0.9445,0.9385,0.9255,0.91,0.9445,0.941,0.936
 phash,0.5905,0.5875,0.589,0.59,0.589,0.5905,0.552,0.481,0.3885,0.5905,0.2215,0.104,0.0725,0.5905,0.591,0.5915,0.591,0.589
 radio,0.853,0.8575,0.8315,0.799,0.7585,0.853,0.8505,0.8515,0.849,0.853,0.8375,0.7995,0.727,0.853,0.845,0.846,0.8465,0.845
 sift,0.9765,0.9785,0.9605,0.951,0.915,0.9765,0.9795,0.979,0.978,0.9765,0.9715,0.9705,0.9615,0.9765,0.9795,0.9765,0.9755,0.9745
+```
+
+### `results/summary_tables/20261212_223630/corruptions.csv`
+
+```csv
+identifier,corruption,n_with,n_without,top1_with,top1_without,raw_diff,adjusted_effect,adjusted_effect_lo,adjusted_effect_hi,odds_ratio,name_top1_with,name_top1_without
+dinov3,(none),30,,1.0,,,,,,,1.0,
+dinov3,blur,784,1216,0.8992346938775511,0.8832236842105263,0.016011009667024734,0.01722938972490532,-0.009548909690522927,0.04319672545208826,1.2028916624101764,0.9630102040816326,0.96875
+dinov3,glare,886,1114,0.8758465011286681,0.900359066427289,-0.024512565298620892,-0.02434601481718326,-0.051792677553314695,0.0006490245453098498,0.7749798936629801,0.9582392776523702,0.9730700179533214
+dinov3,jpeg,1173,827,0.8840579710144928,0.8972188633615478,-0.013160892347054975,-0.010713964524680715,-0.03489400966235376,0.016778540021341333,0.8922325254118948,0.9633418584825234,0.9709794437726723
+dinov3,low_resolution,721,1279,0.8793342579750347,0.8952306489444879,-0.015896390969453167,-0.01730794856196755,-0.04790403299396172,0.00985576937337465,0.8356036777119916,0.970873786407767,0.9640344018764659
+dinov3,motion_blur,311,1689,0.8778135048231511,0.8916518650088809,-0.013838360185729814,-0.017866803705149755,-0.05959436221809522,0.02067672373043631,0.8348884433278843,0.9678456591639871,0.9662522202486679
+dinov3,occlusion_black,302,1698,0.8178807947019867,0.9022379269729093,-0.08435713227092256,-0.12008740975600647,-0.1720301771816096,-0.06870021043349972,0.3671204815663807,0.9172185430463576,0.9752650176678446
+dinov3,occlusion_solid,315,1685,0.8031746031746032,0.9056379821958457,-0.10246337902124247,-0.14064007033089718,-0.19021840156128156,-0.08965584968084143,0.3193995453916351,0.8666666666666667,0.9851632047477745
+dinov3,shadow,477,1523,0.8616352201257862,0.8982271831910703,-0.03659196306528412,-0.0371346154974498,-0.07102117865615873,-0.004692877360012563,0.6929632214384862,0.9517819706498952,0.9711096520026264
+dinov3,sleeve,776,1224,0.8917525773195877,0.8880718954248366,0.0036806818947511255,0.0051158574799741495,-0.02372803622205632,0.032361559016830924,1.055767759073393,0.9677835051546392,0.9656862745098039
+dinov3,tilt,613,1387,0.8792822185970636,0.8940158615717375,-0.014733642974673944,-0.018756407835670244,-0.0490387114466302,0.012089866136446057,0.82457170271477,0.9543230016313213,0.9718817591925017
+dinov3_cpu,(none),30,,1.0,,,,,,,1.0,
+dinov3_cpu,blur,784,1216,0.8992346938775511,0.8832236842105263,0.016011009667024734,0.01722938972490532,-0.009548909690522927,0.04319672545208826,1.2028916624101764,0.9630102040816326,0.96875
+dinov3_cpu,glare,886,1114,0.8758465011286681,0.900359066427289,-0.024512565298620892,-0.02434601481718326,-0.051792677553314695,0.0006490245453098498,0.7749798936629801,0.9582392776523702,0.9730700179533214
+dinov3_cpu,jpeg,1173,827,0.8840579710144928,0.8972188633615478,-0.013160892347054975,-0.010713964524680715,-0.03489400966235376,0.016778540021341333,0.8922325254118948,0.9633418584825234,0.9709794437726723
+dinov3_cpu,low_resolution,721,1279,0.8793342579750347,0.8952306489444879,-0.015896390969453167,-0.01730794856196755,-0.04790403299396172,0.00985576937337465,0.8356036777119916,0.970873786407767,0.9640344018764659
+dinov3_cpu,motion_blur,311,1689,0.8778135048231511,0.8916518650088809,-0.013838360185729814,-0.017866803705149755,-0.05959436221809522,0.02067672373043631,0.8348884433278843,0.9678456591639871,0.9662522202486679
+dinov3_cpu,occlusion_black,302,1698,0.8178807947019867,0.9022379269729093,-0.08435713227092256,-0.12008740975600647,-0.1720301771816096,-0.06870021043349972,0.3671204815663807,0.9172185430463576,0.9752650176678446
+dinov3_cpu,occlusion_solid,315,1685,0.8031746031746032,0.9056379821958457,-0.10246337902124247,-0.14064007033089718,-0.19021840156128156,-0.08965584968084143,0.3193995453916351,0.8666666666666667,0.9851632047477745
+dinov3_cpu,shadow,477,1523,0.8616352201257862,0.8982271831910703,-0.03659196306528412,-0.0371346154974498,-0.07102117865615873,-0.004692877360012563,0.6929632214384862,0.9517819706498952,0.9711096520026264
+dinov3_cpu,sleeve,776,1224,0.8917525773195877,0.8880718954248366,0.0036806818947511255,0.0051158574799741495,-0.02372803622205632,0.032361559016830924,1.055767759073393,0.9677835051546392,0.9656862745098039
+dinov3_cpu,tilt,613,1387,0.8792822185970636,0.8940158615717375,-0.014733642974673944,-0.018756407835670244,-0.0490387114466302,0.012089866136446057,0.82457170271477,0.9543230016313213,0.9718817591925017
+ocr,(none),30,,0.8,,,,,,,0.9333333333333333,
+ocr,blur,784,1216,0.5727040816326531,0.6307565789473685,-0.0580524973147154,-0.05862661862200449,-0.09914788640020031,-0.01716463983413224,0.7717472705974875,0.7181122448979592,0.7796052631578947
+ocr,glare,886,1114,0.6027088036117382,0.6122082585278277,-0.0094994549160895,-0.007925066487449298,-0.04883009406264053,0.03209061734089798,0.96534756563711,0.7471783295711061,0.7621184919210053
+ocr,jpeg,1173,827,0.5959079283887468,0.6251511487303507,-0.02924322034160387,-0.027676689299697486,-0.07174317735839111,0.012105440639591982,0.8838908814720254,0.7468030690537084,0.7678355501813785
+ocr,low_resolution,721,1279,0.5492371705963939,0.6411258795934324,-0.09188870899703849,-0.0996728981360744,-0.14406082671897574,-0.054720706906256536,0.6460325370046298,0.6685159500693482,0.8045347928068803
+ocr,motion_blur,311,1689,0.43086816720257237,0.640615748963884,-0.20974758176131159,-0.2145040954051525,-0.2731574201339044,-0.1559428436643691,0.40339715607966425,0.5048231511254019,0.8016577856719953
+ocr,occlusion_black,302,1698,0.5132450331125827,0.6248527679623086,-0.11160773484972586,-0.13772322819739763,-0.19714353541914473,-0.0804728887192964,0.55247639450213,0.5993377483443708,0.7832744405182568
+ocr,occlusion_solid,315,1685,0.5015873015873016,0.627893175074184,-0.12630587348688238,-0.15862700536916913,-0.21720062237778842,-0.10063794343574844,0.5059205242924564,0.5968253968253968,0.7851632047477745
+ocr,shadow,477,1523,0.59958071278826,0.6106369008535785,-0.011056188065318495,-0.014139228959564867,-0.06198385446742253,0.03129255742978681,0.9391829043702641,0.7421383647798742,0.7596848325673013
+ocr,sleeve,776,1224,0.6069587628865979,0.6086601307189542,-0.0017013678323563042,7.492269427668498e-05,-0.045512910866506606,0.03929315156708358,1.0003336215783891,0.7538659793814433,0.7565359477124183
+ocr,tilt,613,1387,0.601957585644372,0.6106705118961788,-0.008712926251806863,-0.01588145144313914,-0.0622291223265895,0.03219155449123318,0.9319095377943465,0.734094616639478,0.7649603460706561
+orb,(none),30,,1.0,,,,,,,1.0,
+orb,blur,784,1216,0.9528061224489796,0.9391447368421053,0.013661385606874243,0.013336242639202113,-0.005323343955482481,0.033751596632420826,1.3014366633345664,0.9961734693877551,0.9925986842105263
+orb,glare,886,1114,0.9413092550790068,0.9470377019748654,-0.005728446895858608,-0.00554608423829667,-0.02539433001427017,0.01487453835381336,0.8994605773777284,0.989841986455982,0.9973070017953322
+orb,jpeg,1173,827,0.9369138959931799,0.9552599758162031,-0.018346079823023276,-0.01799879766096755,-0.037190701187745166,0.0024336056813799704,0.6993927508797755,0.9931798806479113,0.9951632406287787
+orb,low_resolution,721,1279,0.9389736477115118,0.947615324472244,-0.008641676760732131,-0.00850244074519645,-0.02927470454886376,0.012672045844960293,0.8519406514657109,0.9930651872399445,0.9945269741985927
+orb,motion_blur,311,1689,0.9581993569131833,0.9419775014801658,0.016221855433017462,0.015815252620369157,-0.010345049239662485,0.03947310488096362,1.4008270950263002,0.9871382636655949,0.9952634695085849
+orb,occlusion_black,302,1698,0.9337748344370861,0.9464075382803298,-0.012632703843243664,-0.017074719356605983,-0.05139499599804214,0.013589978546390649,0.7414687951467491,0.9768211920529801,0.997055359246172
+orb,occlusion_solid,315,1685,0.9301587301587302,0.9471810089020771,-0.01702227874334694,-0.020783238917107795,-0.05641778667728079,0.011965084423081068,0.6986592693493042,0.9841269841269841,0.9958456973293769
+orb,shadow,477,1523,0.9308176100628931,0.9487852921864741,-0.01796768212358102,-0.017027730672499842,-0.04312667334039465,0.0066956614830928195,0.7364701824422961,0.9958071278825996,0.9934340118187788
+orb,sleeve,776,1224,0.9432989690721649,0.9452614379084967,-0.0019624688363317766,-0.001709753842070718,-0.02267134316357461,0.019200085420038347,0.9678150130603412,0.9896907216494846,0.9967320261437909
+orb,tilt,613,1387,0.9445350734094616,0.9444844989185291,5.057449093248678e-05,-0.0013191458069047148,-0.02144364556917051,0.02073382414526867,0.9751053365829466,0.9902120717781403,0.9956741167988464
+orb_exhaustive,(none),1,,1.0,,,,,,,1.0,
+orb_exhaustive,blur,43,57,0.9069767441860465,0.9298245614035088,-0.02284781721746232,-0.01920156339568651,-0.14255644305105794,0.08696667415246082,0.7528733766332518,1.0,1.0
+orb_exhaustive,glare,48,52,0.9166666666666666,0.9230769230769231,-0.0064102564102564985,-0.011238625074739394,-0.13819350945502643,0.09789172332722493,0.8460496503685722,1.0,1.0
+orb_exhaustive,jpeg,61,39,0.9344262295081968,0.8974358974358975,0.03699033207229929,0.01075461262491612,-0.09942304728106846,0.13341934772170871,1.1734712694826988,1.0,1.0
+orb_exhaustive,low_resolution,29,71,0.9310344827586207,0.9154929577464789,0.015541525012141788,0.017598929615231546,-0.1385724079866839,0.13395995908231256,1.3151861654172097,1.0,1.0
+orb_exhaustive,motion_blur,14,86,1.0,0.9069767441860465,0.09302325581395354,0.08964460630041074,0.018303681737402856,0.1538775364675219,227.0285110587613,1.0,1.0
+orb_exhaustive,occlusion_black,22,78,1.0,0.8974358974358975,0.10256410256410253,0.1003126077867248,0.03755823046553704,0.17742283156094305,408.50121804756606,1.0,1.0
+orb_exhaustive,occlusion_solid,15,85,1.0,0.9058823529411765,0.09411764705882353,0.09739169532243828,0.02315634979849378,0.1705390941724054,375.229985595976,1.0,1.0
+orb_exhaustive,shadow,22,78,0.9090909090909091,0.9230769230769231,-0.013986013986014068,-0.04481841037182848,-0.29333281706666775,0.08980911987109169,0.5506347111619666,1.0,1.0
+orb_exhaustive,sleeve,40,60,0.95,0.9,0.04999999999999993,0.046291144997004395,-0.05216943987019755,0.15676370203161483,2.11036102787874,1.0,1.0
+orb_exhaustive,tilt,30,70,0.9,0.9285714285714286,-0.02857142857142858,-0.04008514155230226,-0.20700836757728744,0.08611746235121666,0.5731718470043995,1.0,1.0
+phash,(none),30,,0.8666666666666667,,,,,,,0.9,
+phash,blur,784,1216,0.5918367346938775,0.5896381578947368,0.0021985767991407057,0.014724643414817514,-0.020545844074135778,0.05143364419876142,1.0906015598726526,0.639030612244898,0.631578947368421
+phash,glare,886,1114,0.5214446952595937,0.6454219030520646,-0.1239772077924709,-0.12054274370717757,-0.1617020126205711,-0.0829566439979078,0.496416869418109,0.5609480812641083,0.6929982046678635
+phash,jpeg,1173,827,0.587382779198636,0.5949214026602176,-0.007538623461581628,0.006723838578726011,-0.028472674121228364,0.044405331579197176,1.0402850417267422,0.6308610400682012,0.6396614268440145
+phash,low_resolution,721,1279,0.5936199722607489,0.5887412040656763,0.0048787681950726025,-0.00395426270977337,-0.038730065468145926,0.03421832099884664,0.9770429006693985,0.6421636615811374,0.6301798279906177
+phash,motion_blur,311,1689,0.5916398713826366,0.5902901124925992,0.0013497588900374113,-0.008408584761848982,-0.057723576841495025,0.042666887872877465,0.9519352786275923,0.6302250803858521,0.635287152161042
+phash,occlusion_black,302,1698,0.17880794701986755,0.6637220259128387,-0.4849140788929711,-0.5216777281107029,-0.5642250485976797,-0.47643320812900286,0.06259232835943482,0.17880794701986755,0.715547703180212
+phash,occlusion_solid,315,1685,0.23492063492063492,0.656973293768546,-0.42205265884791104,-0.47454787852073244,-0.5201888940373698,-0.4317033978126193,0.08510637419540164,0.25396825396825395,0.7056379821958457
+phash,shadow,477,1523,0.5073375262054507,0.6165462902166776,-0.10920876401122692,-0.10843701544891347,-0.15143031693824946,-0.06820705035910472,0.5394536308985343,0.549266247379455,0.6611950098489823
+phash,sleeve,776,1224,0.5798969072164949,0.5972222222222222,-0.017325315005727315,-0.009999755201765777,-0.048892477102497424,0.024489208919457328,0.9430110597439506,0.6288659793814433,0.6380718954248366
+phash,tilt,613,1387,0.5905383360522023,0.5904830569574622,5.5279094740123824e-05,-0.0040773001356607585,-0.04407533490309828,0.03340118636837717,0.976344882594024,0.636215334420881,0.6337418889689979
+radio,(none),30,,0.9333333333333333,,,,,,,1.0,
+radio,blur,784,1216,0.8443877551020408,0.8585526315789473,-0.014164876476906563,-0.012765237162046366,-0.04318832697490897,0.019606344779667807,0.9013760417031763,0.9591836734693877,0.9498355263157895
+radio,glare,886,1114,0.8555304740406321,0.8509874326750448,0.004543041365587253,0.0049424009584268114,-0.02597502319129018,0.03310363179567009,1.0413926598690495,0.95372460496614,0.9533213644524237
+radio,jpeg,1173,827,0.8388746803069054,0.8730350665054414,-0.03416038619853601,-0.032026769567479775,-0.06128891501522693,-0.0018979802138329445,0.7657551973708591,0.9403239556692242,0.9721886336154776
+radio,low_resolution,721,1279,0.8460471567267683,0.8569194683346364,-0.010872311607868057,-0.014775927409885663,-0.04853283513459564,0.016612160128386448,0.8871570925622289,0.9431345353675451,0.9593432369038312
+radio,motion_blur,311,1689,0.8520900321543409,0.8531675547661338,-0.001077522611792947,-0.0041877016113688265,-0.04613637673290321,0.03770654870404308,0.9665284513918976,0.932475884244373,0.9573712255772646
+radio,occlusion_black,302,1698,0.7947019867549668,0.8633686690223793,-0.06866668226741246,-0.10038585621572085,-0.15690206107276067,-0.04637263098195739,0.49418875937331047,0.8807947019867549,0.9664310954063604
+radio,occlusion_solid,315,1685,0.7555555555555555,0.8712166172106824,-0.1156610616551269,-0.14145905611811554,-0.1952046377608243,-0.08723042792782641,0.38859298124669883,0.8380952380952381,0.9750741839762611
+radio,shadow,477,1523,0.8385744234800838,0.8575180564674983,-0.018943632987414527,-0.01988298890853599,-0.0604563687122127,0.015495946066460634,0.8534149823020563,0.949685534591195,0.9546946815495733
+radio,sleeve,776,1224,0.8466494845360825,0.8570261437908496,-0.010376659254767162,-0.008945735588142937,-0.040183175914948466,0.021418995601311965,0.9296866642832515,0.9497422680412371,0.9558823529411765
+radio,tilt,613,1387,0.8466557911908646,0.855803893294881,-0.009148102104016398,-0.01229596475927255,-0.045288901070385176,0.023800465478813503,0.9053219354238241,0.9429037520391517,0.9581831290555155
+radio_cpu,(none),30,,0.9333333333333333,,,,,,,1.0,
+radio_cpu,blur,784,1216,0.8456632653061225,0.859375,-0.013711734693877542,-0.012293157927385405,-0.04245556631206515,0.019680145908427444,0.904229860577538,0.9591836734693877,0.9498355263157895
+radio_cpu,glare,886,1114,0.8566591422121896,0.8518850987432675,0.0047740434689221845,0.005150694170668082,-0.0264934828957826,0.033549950264864695,1.0434675987197062,0.95372460496614,0.9533213644524237
+radio_cpu,jpeg,1173,827,0.8397271952259164,0.8742442563482467,-0.03451706112233022,-0.032355837954415816,-0.062134581856652694,-0.0012162673328313849,0.7622330278668128,0.9403239556692242,0.9721886336154776
+radio_cpu,low_resolution,721,1279,0.8474341192787794,0.8577013291634089,-0.01026720988462948,-0.014172564578817179,-0.047585743613933223,0.01772296848507225,0.8907961603573824,0.9431345353675451,0.9593432369038312
+radio_cpu,motion_blur,311,1689,0.8520900321543409,0.8543516873889876,-0.00226165523464672,-0.005474065748900622,-0.04689922927105236,0.03493569602287681,0.9562987453504237,0.932475884244373,0.9573712255772646
+radio_cpu,occlusion_black,302,1698,0.7947019867549668,0.8645465253239105,-0.06984453856894368,-0.10199146906209577,-0.15885939186639828,-0.04914333681374422,0.48740900221843453,0.8807947019867549,0.9664310954063604
+radio_cpu,occlusion_solid,315,1685,0.7555555555555555,0.8724035608308606,-0.11684800527530503,-0.14336920312335996,-0.1973006401918599,-0.08865362504588156,0.3825212603154625,0.8380952380952381,0.9750741839762611
+radio_cpu,shadow,477,1523,0.8385744234800838,0.8588312541037426,-0.020256830623658795,-0.021330168581386217,-0.06174673164284281,0.014713125147461141,0.8429903974050028,0.949685534591195,0.9546946815495733
+radio_cpu,sleeve,776,1224,0.8479381443298969,0.8578431372549019,-0.009904992925005018,-0.008358087423407793,-0.040948728276137145,0.021551406460624485,0.9337118401952522,0.9497422680412371,0.9558823529411765
+radio_cpu,tilt,613,1387,0.8466557911908646,0.8572458543619322,-0.010590063171067587,-0.013844592186385632,-0.0465139507839581,0.022340736109103,0.8935629720394416,0.9429037520391517,0.9581831290555155
+sift,(none),30,,1.0,,,,,,,1.0,
+sift,blur,784,1216,0.9732142857142857,0.9786184210526315,-0.005404135338345828,-0.005298551299124865,-0.01842257198157655,0.008580397436507752,0.7952746747250431,0.9974489795918368,0.9983552631578947
+sift,glare,886,1114,0.9785553047404063,0.9748653500897666,0.003689954650639704,0.0035375210358125674,-0.01003735230575458,0.015809585053858037,1.1706033173602342,0.9988713318284425,0.9973070017953322
+sift,jpeg,1173,827,0.9744245524296675,0.9794437726723095,-0.0050192202426420085,-0.004893267364774102,-0.017814819281125695,0.009272897318324572,0.802289789947098,0.9974424552429667,0.9987908101571947
+sift,low_resolution,721,1279,0.9764216366158114,0.9765441751368257,-0.00012253852101429263,-0.001200011713683732,-0.015558975166399135,0.011979456799688046,0.9488392057336053,0.9958391123439667,0.9992181391712275
+sift,motion_blur,311,1689,0.9646302250803859,0.9786856127886323,-0.014055387708246436,-0.01540769543735049,-0.03816630622175439,0.005469023114491054,0.5658438695832424,0.9935691318327974,0.9988158673771462
+sift,occlusion_black,302,1698,0.9801324503311258,0.9758539458186102,0.004278504512515657,0.0014219618334909208,-0.02043769255013396,0.018594393156036094,1.0661502795461677,0.9933774834437086,0.9988221436984688
+sift,occlusion_solid,315,1685,0.9555555555555556,0.9804154302670623,-0.024859874711506746,-0.026756545984363483,-0.05332331280520001,-0.003572869247722798,0.40573140697178545,0.9936507936507937,0.998813056379822
+sift,shadow,477,1523,0.9790356394129979,0.9757058437294813,0.0033297956835165454,0.002273135524645107,-0.014324119231299507,0.01780185984337149,1.1083386717412296,1.0,0.9973736047275115
+sift,sleeve,776,1224,0.9664948453608248,0.9828431372549019,-0.01634829189407716,-0.016021195488607663,-0.0321140216685457,-0.0012155186396667407,0.5069798366168174,0.9961340206185567,0.9991830065359477
+sift,tilt,613,1387,0.967373572593801,0.9805335255948089,-0.013159953001007918,-0.01384853525518772,-0.031244269440341838,0.0006852435604678907,0.570893491072953,0.9951060358890701,0.9992790194664743
+sift_exhaustive,(none),1,,1.0,,,,,,,1.0,
+sift_exhaustive,blur,43,57,0.9534883720930233,0.9473684210526315,0.006119951040391758,0.0006585462779426021,-0.15096020991025358,0.10019294932435255,1.0156163605463473,0.9767441860465116,0.9824561403508771
+sift_exhaustive,glare,48,52,0.9791666666666666,0.9230769230769231,0.0560897435897435,0.062318915415316985,-0.049915105402288835,0.18412740644302822,4.9262480234724375,1.0,0.9615384615384616
+sift_exhaustive,jpeg,61,39,0.9508196721311475,0.9487179487179487,0.0021017234131988083,0.031409267927404845,-0.058479651529182664,0.1620987132032814,1.9927549615264772,0.9672131147540983,1.0
+sift_exhaustive,low_resolution,29,71,0.9310344827586207,0.9577464788732394,-0.02671199611461872,-0.04938755473919084,-0.17339990229771673,0.08304562113432828,0.3700104304505808,0.9310344827586207,1.0
+sift_exhaustive,motion_blur,14,86,0.9285714285714286,0.9534883720930233,-0.02491694352159468,-0.009637661477926157,-0.2585379783198761,0.08334523040284306,0.8071013179807927,0.9285714285714286,0.9883720930232558
+sift_exhaustive,occlusion_black,22,78,0.9090909090909091,0.9615384615384616,-0.0524475524475525,-0.05933983569795662,-0.2406212622958573,0.06981467303488813,0.32824559578142787,0.9090909090909091,1.0
+sift_exhaustive,occlusion_solid,15,85,0.9333333333333333,0.9529411764705882,-0.019607843137254832,-0.039628909051921395,-0.21687351244007583,0.0836495731065553,0.46243251632351534,1.0,0.9764705882352941
+sift_exhaustive,shadow,22,78,0.9545454545454546,0.9487179487179487,0.005827505827505908,-0.00037757440288430755,-0.2353522364730245,0.09944356073253288,0.9911778547984057,1.0,0.9743589743589743
+sift_exhaustive,sleeve,40,60,0.9,0.9833333333333333,-0.08333333333333326,-0.08827135662449283,-0.21274143934789436,0.025703260087710404,0.12795525692939047,0.95,1.0
+sift_exhaustive,tilt,30,70,0.9333333333333333,0.9571428571428572,-0.023809523809523836,0.001319747303311165,-0.12909819432256942,0.08410229514322719,1.0316560362544167,0.9333333333333333,1.0
+```
+
+### `results/summary_tables/20261212_223630/detectors.csv`
+
+```csv
+detector,frames,n_gt,n_det,precision,recall,mean_iou,empty_frames,empty_with_detections,median_ms,p95_ms,fps,precision_lo,precision_hi,recall_lo,recall_hi,device,load_ms,first_call_ms,peak_gpu_mb,startup_ms
+yolo_obb,1500,14338,14302,0.9986015941826318,0.9960942948807365,0.9363264859725532,77,0.0,53.260000000000005,100.47171999999999,18.775816748028536,0.9979833836917978,0.9991540135247089,0.9949512339032609,0.9970834792599955,cuda,257.414,1110.3281,20.4326171875,1367.7421
+classical,1500,14338,1698,0.8274440518256773,0.0979913516529502,0.8832963634470841,77,0.03896103896103896,13.7884,25.480425,72.52473093324824,0.807464286764881,0.8474775320997662,0.09140976416076635,0.10446307024028621,cpu,12.303,41.4466,,53.7496
+```
+
+### `results/summary_tables/20261212_223630/exhaustive.csv`
+
+```csv
+identifier,baseline,n,shortlist_top1,exhaustive_top1,top1_diff,top1_diff_lo,top1_diff_hi,shortlist_name_top1,exhaustive_name_top1,same_top1,only_exhaustive_right,only_shortlist_right,shortlist_median_ms,exhaustive_median_ms,speedup
+orb,orb_exhaustive,100,0.91,0.92,0.010000000000000009,0.0,0.03,0.99,1.0,0.99,1,0,26.5995,6157.8405999999995,231.5021184608733
+sift,sift_exhaustive,100,0.95,0.95,0.0,0.0,0.0,0.98,0.98,0.98,0,0,99.3982,18249.031450000002,183.59519035555977
+```
+
+### `results/summary_tables/20261212_223630/identifiers.csv`
+
+```csv
+identifier,device,n,top1,top1_lo,top1_hi,top5,top5_lo,top5_hi,name_top1,name_top1_lo,name_top1_hi,name_top5,coverage,conf_precision,conf_recall,shortlist_recall,miss_not_shortlisted,miss_after_shortlist,median_ms,p95_ms,mean_ms,fps,load_ms,first_call_ms,startup_ms,peak_gpu_mb,errors
+sift,cpu,2000,0.9765,0.969,0.983,0.998,0.996,0.9995,0.998,0.996,1.0,0.9995,1.0,0.9765,1.0,0.998,0.002,0.0215,95.0535,183.156825,105.85091380000001,10.520391148142888,938.8036,189.292,1128.0955999999999,,0
+sift_exhaustive,cpu,100,0.95,0.9,0.99,1.0,1.0,1.0,0.98,0.95,1.0,1.0,1.0,0.95,1.0,,,,18249.031450000002,47648.99677,23155.138539000003,0.05479742871504558,557.3461,41788.8862,42346.2323,,0
+orb,cpu,2000,0.9445,0.934,0.9545,0.989,0.9845,0.9935,0.994,0.9905,0.997,0.9955,0.9995,0.9449724862431216,1.0,0.9895,0.0105,0.045,29.18875,77.71358,35.66099175,34.259774741981076,264.3282,285.9846,550.3127999999999,,0
+orb_exhaustive,cpu,100,0.92,0.86,0.97,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,0.92,1.0,,,,6157.8405999999995,14008.8706,6932.7113420000005,0.16239459007756712,64.4045,11401.3165,11465.721000000001,,0
+dinov3,cuda,2000,0.8895,0.8765,0.904,0.976,0.969,0.9825,0.9665,0.958,0.974,0.976,0.7895,0.9252691576947435,0.821247892074199,,,,11.419699999999999,12.528945,11.629560450000001,87.56797464031456,499.9911,242.662,742.6531,93.66357421875,0
+dinov3_cpu,cpu,2000,0.8895,0.8765,0.904,0.976,0.969,0.9825,0.9665,0.958,0.974,0.976,0.7895,0.9252691576947435,0.821247892074199,,,,36.01765,39.891815,34.5484287,27.764165624353613,81.9977,73.0416,155.0393,,0
+radio_cpu,cpu,2000,0.854,0.838,0.869,0.9705,0.9625,0.9775,0.9535,0.943,0.9625125,0.9725,0.7165,0.8862526168876483,0.7435597189695551,,,,266.9374,323.96941999999996,271.04001064999994,3.746196673826897,511.4374,324.4464,835.8838000000001,,0
+radio,cuda,2000,0.853,0.837,0.868,0.9705,0.9625,0.9775,0.9535,0.943,0.9625125,0.9725,0.7165,0.8848569434752268,0.7432590855803048,,,,12.16335,12.41324,12.195359100000001,82.21419263607477,1340.2215,59.6237,1399.8452000000002,396.39990234375,0
+ocr,cpu,2000,0.608,0.5875,0.6305,0.6485,0.628,0.669,0.7555,0.737,0.7735124999999999,0.8115,0.7065,0.7926397735314933,0.9210526315789473,,,,98.05855,221.86940499999997,109.5849314,10.19798885461798,436.1838,243.0353,679.2191,,0
+phash,cpu,2000,0.5905,0.5695,0.611,0.7385,0.7184875000000001,0.757,0.6345,0.614,0.6545124999999999,0.7445,0.895,0.647486033519553,0.9813717188823031,,,,0.8655,0.901705,0.8750022000000001,1155.4015020219526,12.0119,9.222,21.2339,,0
+```
+
+### `results/summary_tables/20261212_223630/latency.csv`
+
+```csv
+run,kind,source,detector,identifier,device,stage,count,mean_ms,median_ms,p95_ms,min_ms,max_ms,fps
+corrupted_cards__dinov3,identifier,corrupted_cards,,dinov3,cuda,identify,2000,11.629560450000001,11.419699999999999,12.528945,11.2114,17.8182,87.56797464031456
+corrupted_cards__dinov3_cpu,identifier,corrupted_cards,,dinov3_cpu,cpu,identify,2000,34.5484287,36.01765,39.891815,25.3475,65.9541,27.764165624353613
+corrupted_cards__ocr,identifier,corrupted_cards,,ocr,cpu,identify,2000,109.5849314,98.05855,221.86940499999997,21.1601,384.5903,10.19798885461798
+corrupted_cards__orb,identifier,corrupted_cards,,orb,cpu,identify,2000,35.66099175,29.18875,77.71358,3.6594,164.2687,34.259774741981076
+corrupted_cards__orb_exhaustive,identifier,corrupted_cards,,orb_exhaustive,cpu,identify,100,6932.7113420000005,6157.8405999999995,14008.8706,1628.2692,19142.9935,0.16239459007756712
+corrupted_cards__phash,identifier,corrupted_cards,,phash,cpu,identify,2000,0.8750022000000001,0.8655,0.901705,0.857,1.5059,1155.4015020219526
+corrupted_cards__radio,identifier,corrupted_cards,,radio,cuda,identify,2000,12.195359100000001,12.16335,12.41324,11.9765,15.4949,82.21419263607477
+corrupted_cards__radio_cpu,identifier,corrupted_cards,,radio_cpu,cpu,identify,2000,271.04001064999994,266.9374,323.96941999999996,207.1855,442.2298,3.746196673826897
+corrupted_cards__sift,identifier,corrupted_cards,,sift,cpu,identify,2000,105.85091380000001,95.0535,183.156825,29.6016,320.5373,10.520391148142888
+corrupted_cards__sift_exhaustive,identifier,corrupted_cards,,sift_exhaustive,cpu,identify,100,23155.138539000003,18249.031450000002,47648.99677,3210.1767,80295.1655,0.05479742871504558
+scenes_test__classical+dinov3,pipeline,scenes_test,classical,dinov3,cuda,detect,1500,14.809128000000001,14.075050000000001,25.77896,4.255,41.2386,71.04770498150982
+scenes_test__classical+dinov3,pipeline,scenes_test,classical,dinov3,cuda,identify,1698,12.885085276796229,12.76025,14.654129999999995,11.2678,29.2014,78.36837052565585
+scenes_test__classical+dinov3,pipeline,scenes_test,classical,dinov3,cuda,frame_total,1500,29.39504453333333,26.044999999999998,63.47080499999999,4.255,135.22889999999998,38.395085429065084
+scenes_test__classical+orb,pipeline,scenes_test,classical,orb,cpu,detect,1500,18.89832786666667,17.91855,34.861979999999996,3.9232,46.4229,55.80808714990889
+scenes_test__classical+orb,pipeline,scenes_test,classical,orb,cpu,identify,1698,18.11929776207303,13.351400000000002,50.51943999999998,1.1377,160.209,74.89851251554143
+scenes_test__classical+orb,pipeline,scenes_test,classical,orb,cpu,frame_total,1500,39.40937293333333,26.4194,112.748975,3.9232,323.8029,37.85097314851965
+scenes_test__classical+phash,pipeline,scenes_test,classical,phash,cpu,detect,1500,14.487799200000001,13.8088,25.494024999999997,3.9825,39.5635,72.41758878396385
+scenes_test__classical+phash,pipeline,scenes_test,classical,phash,cpu,identify,1698,0.9286558892815077,0.9133,1.0791199999999999,0.8413,1.6683,1094.9304719150334
+scenes_test__classical+phash,pipeline,scenes_test,classical,phash,cpu,frame_total,1500,15.539037666666665,14.7699,26.39344,3.9825,43.117999999999995,67.70526543849316
+scenes_test__classical,pipeline,scenes_test,classical,,cpu,detect,1500,14.520578866666668,13.7884,25.480425,4.1987,39.5858,72.52473093324824
+scenes_test__classical,pipeline,scenes_test,classical,,cpu,frame_total,1500,14.520578866666668,13.7884,25.480425,4.1987,39.5858,72.52473093324824
+scenes_test__yolo_obb+dinov3,pipeline,scenes_test,yolo_obb,dinov3,cuda,detect,1500,46.65543600000001,44.951750000000004,89.516395,10.5448,122.4091,22.24607495814957
+scenes_test__yolo_obb+dinov3,pipeline,scenes_test,yolo_obb,dinov3,cuda,identify,14302,11.531674129492378,11.35775,12.30986,11.0869,26.1,88.04560762474962
+scenes_test__yolo_obb+dinov3,pipeline,scenes_test,yolo_obb,dinov3,cuda,frame_total,1500,156.60610493333334,153.90294999999998,298.62271,10.5448,368.8263,6.497601248059249
+scenes_test__yolo_obb+orb,pipeline,scenes_test,yolo_obb,orb,cuda,detect,1500,67.59704446666666,66.7479,116.41083499999999,18.2836,156.845,14.9817447440294
+scenes_test__yolo_obb+orb,pipeline,scenes_test,yolo_obb,orb,cuda,identify,14302,27.525818312124176,21.940649999999998,65.653335,1.2525,210.3275,45.57750112234597
+scenes_test__yolo_obb+orb,pipeline,scenes_test,yolo_obb,orb,cuda,frame_total,1500,330.0465468,236.22195000000002,909.1133449999999,18.2836,1276.0995,4.233306853998961
+scenes_test__yolo_obb+phash,pipeline,scenes_test,yolo_obb,phash,cuda,detect,1500,55.71099946666667,53.563599999999994,101.22675,15.3428,135.3528,18.669394887572906
+scenes_test__yolo_obb+phash,pipeline,scenes_test,yolo_obb,phash,cuda,identify,14302,0.8761174521046009,0.8591,0.9892899999999998,0.7871,2.4512,1164.0088464672333
+scenes_test__yolo_obb+phash,pipeline,scenes_test,yolo_obb,phash,cuda,frame_total,1500,64.06448733333333,62.31855,115.5591,15.3428,149.7559,16.046586449781003
+scenes_test__yolo_obb,pipeline,scenes_test,yolo_obb,,cuda,detect,1500,55.56001746666667,53.260000000000005,100.47171999999999,15.4849,136.4246,18.775816748028536
+scenes_test__yolo_obb,pipeline,scenes_test,yolo_obb,,cuda,frame_total,1500,55.56001746666667,53.260000000000005,100.47171999999999,15.4849,136.4246,18.775816748028536
+sweep_blur_11__dinov3,identifier,sweep_blur_11,,dinov3,cuda,identify,2000,11.4789881,11.3512,11.967115,11.1716,20.4935,88.09641271407428
+sweep_blur_11__ocr,identifier,sweep_blur_11,,ocr,cpu,identify,2000,73.68122604999999,74.7179,122.32318,19.7032,215.5677,13.383673791688471
+sweep_blur_11__orb,identifier,sweep_blur_11,,orb,cpu,identify,2000,22.744894650000003,19.692050000000002,51.313705,2.8327,107.4392,50.78191452895965
+sweep_blur_11__phash,identifier,sweep_blur_11,,phash,cpu,identify,2000,0.9850224499999999,0.97415,1.03256,0.9161,1.5458,1026.5359544218036
+sweep_blur_11__radio,identifier,sweep_blur_11,,radio,cuda,identify,2000,12.32499155,12.2003,12.741335000000001,12.0083,30.6544,81.96519757710875
+sweep_blur_11__sift,identifier,sweep_blur_11,,sift,cpu,identify,2000,55.0916794,53.403099999999995,87.09263999999999,21.9043,180.9057,18.725504699165405
+sweep_blur_15__dinov3,identifier,sweep_blur_15,,dinov3,cuda,identify,2000,11.49236865,11.36335,12.0603,11.1956,19.1029,88.00221765588492
+sweep_blur_15__ocr,identifier,sweep_blur_15,,ocr,cpu,identify,2000,57.67001135,57.914950000000005,102.002875,18.3768,168.4974,17.26669884028217
+sweep_blur_15__orb,identifier,sweep_blur_15,,orb,cpu,identify,2000,12.017636249999999,9.48805,27.834535,2.7717,75.4017,105.39573463461934
+sweep_blur_15__phash,identifier,sweep_blur_15,,phash,cpu,identify,2000,1.0482931000000002,0.9839,1.525845,0.8936,2.0313,1016.3634515702815
+sweep_blur_15__radio,identifier,sweep_blur_15,,radio,cuda,identify,2000,12.281456700000001,12.21325,12.640915,12.0077,14.8208,81.87828792499948
+sweep_blur_15__sift,identifier,sweep_blur_15,,sift,cpu,identify,2000,40.6471161,38.5364,63.361615,20.8568,120.0933,25.949491908948424
+sweep_blur_3__dinov3,identifier,sweep_blur_3,,dinov3,cuda,identify,2000,11.52619515,11.3955,12.207064999999998,11.2292,21.1312,87.75393795796586
+sweep_blur_3__ocr,identifier,sweep_blur_3,,ocr,cpu,identify,2000,104.18034685,95.49005,214.13148999999993,19.4701,354.9866,10.472295281026662
+sweep_blur_3__orb,identifier,sweep_blur_3,,orb,cpu,identify,2000,32.0193695,26.5321,66.89937499999999,3.6669,176.5511,37.69019414219002
+sweep_blur_3__phash,identifier,sweep_blur_3,,phash,cpu,identify,2000,0.9896113999999999,0.9768,1.03742,0.9287,2.5552,1023.7510237510237
+sweep_blur_3__radio,identifier,sweep_blur_3,,radio,cuda,identify,2000,12.58766675,12.217600000000001,13.289885,12.0225,267.7347,81.84913567312728
+sweep_blur_3__sift,identifier,sweep_blur_3,,sift,cpu,identify,2000,91.1163154,83.59105,153.92415499999998,27.2764,307.0592,11.963003216253416
+sweep_blur_7__dinov3,identifier,sweep_blur_7,,dinov3,cuda,identify,2000,11.5290708,11.399049999999999,12.05978,11.2328,24.2766,87.72660879634707
+sweep_blur_7__ocr,identifier,sweep_blur_7,,ocr,cpu,identify,2000,86.92319400000001,83.87315000000001,165.271785,20.0913,313.1034,11.922766701858698
+sweep_blur_7__orb,identifier,sweep_blur_7,,orb,cpu,identify,2000,29.227189700000004,25.034,59.242485,3.0208,148.8142,39.94567388351842
+sweep_blur_7__phash,identifier,sweep_blur_7,,phash,cpu,identify,2000,0.9877976500000001,0.9749,1.0444799999999999,0.9172,1.6232,1025.7462303826032
+sweep_blur_7__radio,identifier,sweep_blur_7,,radio,cuda,identify,2000,12.31096845,12.2159,12.796825,11.9994,15.4,81.8605260357403
+sweep_blur_7__sift,identifier,sweep_blur_7,,sift,cpu,identify,2000,71.68953219999999,70.34774999999999,109.43747,23.6504,199.3566,14.215095720900813
+sweep_glare_0.2__dinov3,identifier,sweep_glare_0.2,,dinov3,cuda,identify,2000,13.357730400000001,13.3574,13.724414999999999,11.3856,19.308,74.86486891161454
+sweep_glare_0.2__ocr,identifier,sweep_glare_0.2,,ocr,cpu,identify,2000,99.9973836,91.36165,215.154195,19.9003,322.7412,10.945511601421384
+sweep_glare_0.2__orb,identifier,sweep_glare_0.2,,orb,cpu,identify,2000,37.09404665,30.46825,80.89153999999998,3.8211,159.4728,32.82105142238232
+sweep_glare_0.2__phash,identifier,sweep_glare_0.2,,phash,cpu,identify,2000,1.05068005,1.0387,1.12822,0.8778,2.066,962.7418888995861
+sweep_glare_0.2__radio,identifier,sweep_glare_0.2,,radio,cuda,identify,2000,14.186851299999999,14.149000000000001,14.838455,12.1452,18.135,70.67637288854336
+sweep_glare_0.2__sift,identifier,sweep_glare_0.2,,sift,cpu,identify,2000,102.50211240000002,91.5579,182.98936999999998,23.7251,320.3746,10.92205041836914
+sweep_glare_0.4__dinov3,identifier,sweep_glare_0.4,,dinov3,cuda,identify,2000,13.42243915,13.35075,13.85198,12.5433,22.4403,74.90215905473475
+sweep_glare_0.4__ocr,identifier,sweep_glare_0.4,,ocr,cpu,identify,2000,100.76300200000001,91.60810000000001,212.891665,17.8622,330.632,10.916065282436815
+sweep_glare_0.4__orb,identifier,sweep_glare_0.4,,orb,cpu,identify,2000,37.116968549999996,30.731650000000002,80.302365,3.6084,177.5957,32.53974322888618
+sweep_glare_0.4__phash,identifier,sweep_glare_0.4,,phash,cpu,identify,2000,1.0823092,1.04455,1.24603,0.8763,3.2313,957.3500550476281
+sweep_glare_0.4__radio,identifier,sweep_glare_0.4,,radio,cuda,identify,2000,14.166312849999999,14.12195,14.594555,13.7455,17.9177,70.81175050187828
+sweep_glare_0.4__sift,identifier,sweep_glare_0.4,,sift,cpu,identify,2000,101.04953900000001,90.80475,176.25343,19.6616,293.1342,11.01263975728142
+sweep_glare_0.6__dinov3,identifier,sweep_glare_0.6,,dinov3,cuda,identify,2000,13.422751700000001,13.3483,13.961419999999999,12.6825,20.87,74.91590689451091
+sweep_glare_0.6__ocr,identifier,sweep_glare_0.6,,ocr,cpu,identify,2000,99.90118519999999,90.3454,211.18773,18.5008,330.4695,11.068632160574861
+sweep_glare_0.6__orb,identifier,sweep_glare_0.6,,orb,cpu,identify,2000,37.109714049999994,31.0176,81.16735,3.4731,173.4161,32.23976065201692
+sweep_glare_0.6__phash,identifier,sweep_glare_0.6,,phash,cpu,identify,2000,1.0065581,0.9767,1.14132,0.869,7.0894,1023.8558410975735
+sweep_glare_0.6__radio,identifier,sweep_glare_0.6,,radio,cuda,identify,2000,14.2168702,14.1539,14.632135,13.7675,17.5053,70.65190512862179
+sweep_glare_0.6__sift,identifier,sweep_glare_0.6,,sift,cpu,identify,2000,98.88370775,88.05935,171.67531,19.5719,288.1182,11.355977531062857
+sweep_occlusion_0.1__dinov3,identifier,sweep_occlusion_0.1,,dinov3,cuda,identify,2000,11.717401299999999,11.58285,12.41166,11.3358,18.6442,86.33453770013425
+sweep_occlusion_0.1__ocr,identifier,sweep_occlusion_0.1,,ocr,cpu,identify,2000,97.7214972,91.52529999999999,195.37944,19.4366,344.2772,10.92594069617909
+sweep_occlusion_0.1__orb,identifier,sweep_occlusion_0.1,,orb,cpu,identify,2000,34.09818445,27.797649999999997,72.33517,3.7911,172.6707,35.97426401152616
+sweep_occlusion_0.1__phash,identifier,sweep_occlusion_0.1,,phash,cpu,identify,2000,0.93788235,0.9227,1.015015,0.864,1.8572,1083.7758751490192
+sweep_occlusion_0.1__radio,identifier,sweep_occlusion_0.1,,radio,cuda,identify,2000,12.2415516,12.1725,12.746215,11.9633,15.2497,82.15239268843706
+sweep_occlusion_0.1__sift,identifier,sweep_occlusion_0.1,,sift,cpu,identify,2000,104.2774881,93.7087,184.897835,18.0537,316.123,10.671367759877151
+sweep_occlusion_0.2__dinov3,identifier,sweep_occlusion_0.2,,dinov3,cuda,identify,2000,11.68470505,11.55685,12.345925,11.3099,17.8217,86.52876865235768
+sweep_occlusion_0.2__ocr,identifier,sweep_occlusion_0.2,,ocr,cpu,identify,2000,92.80054514999999,88.40315000000001,180.39401999999998,19.6155,350.6468,11.311814115221006
+sweep_occlusion_0.2__orb,identifier,sweep_occlusion_0.2,,orb,cpu,identify,2000,31.989938849999998,26.08765,70.26741,3.8527,179.9953,38.33231433264399
+sweep_occlusion_0.2__phash,identifier,sweep_occlusion_0.2,,phash,cpu,identify,2000,0.9372258499999999,0.90755,1.1237199999999998,0.8644,1.8647,1101.8676656933503
+sweep_occlusion_0.2__radio,identifier,sweep_occlusion_0.2,,radio,cuda,identify,2000,12.222945300000001,12.1559,12.647215,11.9198,16.0801,82.26457934007354
+sweep_occlusion_0.2__sift,identifier,sweep_occlusion_0.2,,sift,cpu,identify,2000,101.83307580000002,91.41385,178.22244999999998,17.6688,321.3439,10.939261392010073
+sweep_occlusion_0.3__dinov3,identifier,sweep_occlusion_0.3,,dinov3,cuda,identify,2000,11.73839415,11.5662,12.46654,11.2933,24.237,86.45881966419394
+sweep_occlusion_0.3__ocr,identifier,sweep_occlusion_0.3,,ocr,cpu,identify,2000,86.1510869,83.79615,161.503,18.7081,298.7266,11.933722492023799
+sweep_occlusion_0.3__orb,identifier,sweep_occlusion_0.3,,orb,cpu,identify,2000,29.834149550000003,24.458849999999998,66.86072999999999,3.7583,204.8621,40.88499663720903
+sweep_occlusion_0.3__phash,identifier,sweep_occlusion_0.3,,phash,cpu,identify,2000,0.9239837500000001,0.90885,1.0167,0.863,1.9275,1100.291577267976
+sweep_occlusion_0.3__radio,identifier,sweep_occlusion_0.3,,radio,cuda,identify,2000,12.1418236,12.1084,12.446095,11.8554,15.6159,82.5872947705725
+sweep_occlusion_0.3__sift,identifier,sweep_occlusion_0.3,,sift,cpu,identify,2000,98.0430745,88.90110000000001,175.952345,16.5078,310.9038,11.248454743529607
+sweep_tilt_10__dinov3,identifier,sweep_tilt_10,,dinov3,cuda,identify,2000,11.727986100000003,11.3619,12.77393,11.1326,138.2208,88.0134484549239
+sweep_tilt_10__ocr,identifier,sweep_tilt_10,,ocr,cpu,identify,2000,105.19895444999999,94.82794999999999,227.576535,19.9357,362.7165,10.545414089411404
+sweep_tilt_10__orb,identifier,sweep_tilt_10,,orb,cpu,identify,2000,33.42325765,27.420650000000002,72.10925499999999,3.445,188.1634,36.46886561770052
+sweep_tilt_10__phash,identifier,sweep_tilt_10,,phash,cpu,identify,2000,0.9716638000000001,0.9636,1.04972,0.9199,1.5285,1037.77501037775
+sweep_tilt_10__radio,identifier,sweep_tilt_10,,radio,cuda,identify,2000,12.3875991,12.26675,12.79764,12.0179,18.5155,81.52118531803453
+sweep_tilt_10__sift,identifier,sweep_tilt_10,,sift,cpu,identify,2000,94.63370780000001,85.8583,164.73357999999996,25.0342,284.1954,11.647097601513192
+sweep_tilt_15__dinov3,identifier,sweep_tilt_15,,dinov3,cuda,identify,2000,11.6734073,11.3713,12.799479999999997,11.1507,73.2149,87.94069279677785
+sweep_tilt_15__ocr,identifier,sweep_tilt_15,,ocr,cpu,identify,2000,105.52658004999999,96.1875,228.95589999999999,20.024,360.426,10.396361273554255
+sweep_tilt_15__orb,identifier,sweep_tilt_15,,orb,cpu,identify,2000,33.515927500000004,27.7425,71.95678,3.4954,229.8648,36.04577813823556
+sweep_tilt_15__phash,identifier,sweep_tilt_15,,phash,cpu,identify,2000,0.9638156999999999,0.9623,1.0083149999999999,0.9158,1.4461,1039.176971838304
+sweep_tilt_15__radio,identifier,sweep_tilt_15,,radio,cuda,identify,2000,12.333000700000001,12.2558,12.66897,12.0058,15.5298,81.59402079015649
+sweep_tilt_15__sift,identifier,sweep_tilt_15,,sift,cpu,identify,2000,94.4647086,85.98515,157.783645,27.2161,326.7927,11.629915165583824
+sweep_tilt_25__dinov3,identifier,sweep_tilt_25,,dinov3,cuda,identify,2000,11.592655750000002,11.3451,12.514255,11.1583,23.5659,88.14378013415482
+sweep_tilt_25__ocr,identifier,sweep_tilt_25,,ocr,cpu,identify,2000,104.56135230000001,95.60235,221.93894999999998,20.8867,332.9738,10.45999392274353
+sweep_tilt_25__orb,identifier,sweep_tilt_25,,orb,cpu,identify,2000,33.34046120000001,27.1662,70.67215499999999,3.4885,175.2102,36.810448277639125
+sweep_tilt_25__phash,identifier,sweep_tilt_25,,phash,cpu,identify,2000,0.97266195,0.9609,1.05791,0.9121,1.6587,1040.6910188365075
+sweep_tilt_25__radio,identifier,sweep_tilt_25,,radio,cuda,identify,2000,12.33981625,12.26065,12.71541,12.0549,17.6143,81.56174427946316
+sweep_tilt_25__sift,identifier,sweep_tilt_25,,sift,cpu,identify,2000,93.44876814999999,85.6045,158.77596999999997,26.6786,299.1863,11.681628886331909
+sweep_tilt_35__dinov3,identifier,sweep_tilt_35,,dinov3,cuda,identify,2000,11.53308915,11.3732,12.194585,11.191,18.9992,87.92600147715682
+sweep_tilt_35__ocr,identifier,sweep_tilt_35,,ocr,cpu,identify,2000,103.86508970000001,94.69630000000001,225.418255,22.0481,343.8722,10.560074680848142
+sweep_tilt_35__orb,identifier,sweep_tilt_35,,orb,cpu,identify,2000,33.32308975,27.176650000000002,71.95998999999999,3.4877,188.6876,36.796293877280675
+sweep_tilt_35__phash,identifier,sweep_tilt_35,,phash,cpu,identify,2000,0.9633922,0.95915,1.014535,0.8916,1.5004,1042.5897930459262
+sweep_tilt_35__radio,identifier,sweep_tilt_35,,radio,cuda,identify,2000,12.3304025,12.2629,12.66486,12.0485,15.6097,81.54677930995115
+sweep_tilt_35__sift,identifier,sweep_tilt_35,,sift,cpu,identify,2000,92.15619614999999,85.1293,149.73541499999996,28.7219,272.2273,11.746836870501696
+```
+
+### `results/summary_tables/20261212_223630/pipelines.csv`
+
+```csv
+detector,identifier,frames,cards,recall,recall_lo,recall_hi,e2e_top1,e2e_top1_lo,e2e_top1_hi,e2e_top5,e2e_top5_lo,e2e_top5_hi,e2e_name_top1,found_top1,conf_precision,fp_confident,detect_median_ms,identify_median_ms_card,identify_median_ms_frame,total_median_ms,total_p95_ms,fps,detector_load_ms,detector_first_call_ms,identifier_load_ms,identifier_first_call_ms,startup_ms,peak_gpu_mb,device,cards_lt150,found_lt150,e2e_top1_lt150,found_top1_lt150,cards_150_190,found_150_190,e2e_top1_150_190,found_top1_150_190,cards_190_300,found_190_300,e2e_top1_190_300,found_top1_190_300,cards_ge300,found_ge300,e2e_top1_ge300,found_top1_ge300,found_upright,found_turned,upright_share,found_top1_upright,found_top1_turned
+yolo_obb,orb,1500,14338,0.9960942948807365,0.9949512339032609,0.9970834792599955,0.5828567443158041,0.5616116479650389,0.6046001300621794,0.6189147719347189,0.5963473971218937,0.6417541004908475,0.6353745292230436,0.5851421369556085,0.8968662803176647,0.1,66.7479,21.940649999999998,168.75125,236.22195000000002,909.1133449999999,4.233306853998961,257.414,1110.3281,130.4449,63.719,1561.906,20.4326171875,cuda,7566,7520,0.44356330954269096,0.44627659574468087,2793,2786,0.639813820264948,0.6414213926776741,3379,3376,0.7931340633323468,0.7938388625592417,600,600,0.89,0.89,7040,7242,0.4929281613219437,0.5866477272727273,0.5836785418392709
+yolo_obb,dinov3,1500,14338,0.9960942948807365,0.9949512339032609,0.9970834792599955,0.4097503138513042,0.3946392559819669,0.42384490485541165,0.5375226670386386,0.5203311524552722,0.5532521199476677,0.4564095410796485,0.41135695280773,0.9157088122605364,0.0,44.951750000000004,11.35775,103.1096,153.90294999999998,298.62271,6.497601248059249,257.414,1110.3281,153.2142,29.5671,1550.5233999999998,104.1298828125,cuda,7566,7520,0.2882632831086439,0.29002659574468087,2793,2786,0.47117794486215536,0.4723618090452261,3379,3376,0.5889316365788695,0.5894549763033176,600,600,0.6466666666666666,0.6466666666666666,7040,7242,0.4929281613219437,0.5602272727272727,0.26663904998619165
+yolo_obb,phash,1500,14338,0.9960942948807365,0.9949512339032609,0.9970834792599955,0.17394336727577067,0.16746529117434616,0.18033709837384115,0.23287766773608592,0.2256986326857441,0.23965033340986364,0.19096108243827592,0.1746254026046772,0.3359689277292274,0.15,53.563599999999994,0.8591,7.88705,62.31855,115.5591,16.046586449781003,257.414,1110.3281,1.1541,0.9943,1369.8905,20.4326171875,cuda,7566,7520,0.17895849854612741,0.1800531914893617,2793,2786,0.19011815252416756,0.19059583632447955,3379,3376,0.16040248594258658,0.16054502369668247,600,600,0.11166666666666666,0.11166666666666666,7040,7242,0.4929281613219437,0.3541193181818182,0.00013808340237503452
+classical,orb,1500,14338,0.0979913516529502,0.09140976416076635,0.10446307024028621,0.0696052448040173,0.0641912477361724,0.07486948074340118,0.07392941832891617,0.0682601943003793,0.07942408848410047,0.07532431301436741,0.7103202846975089,0.9164370982552801,0.4061433447098976,17.91855,13.351400000000002,6.04415,26.4194,112.748975,37.85097314851965,12.303,41.4466,124.1215,22.0534,199.92450000000002,,cpu,7566,682,0.05154639175257732,0.5718475073313783,2793,242,0.06480486931614751,0.7479338842975206,3379,398,0.10446877774489494,0.8869346733668342,600,83,0.12333333333333334,0.891566265060241,710,695,0.505338078291815,0.7154929577464789,0.7050359712230215
+classical,dinov3,1500,14338,0.0979913516529502,0.09140976416076635,0.10446307024028621,0.056493234760775564,0.05229880023132213,0.06082599118176404,0.06967498953828986,0.06476778596311113,0.07468882363637301,0.0623517924396708,0.5765124555160143,0.896551724137931,0.0,14.075050000000001,12.76025,12.606300000000001,26.044999999999998,63.47080499999999,38.395085429065084,12.303,41.4466,170.8522,30.8893,255.49110000000002,93.66357421875,cuda,7566,682,0.04004758128469469,0.4442815249266862,2793,242,0.055495882563551736,0.640495867768595,3379,398,0.086712044983723,0.7361809045226131,600,83,0.09833333333333333,0.7108433734939759,710,695,0.505338078291815,0.7577464788732394,0.39136690647482014
+classical,phash,1500,14338,0.0979913516529502,0.09140976416076635,0.10446307024028621,0.023294741247035847,0.020685103824359476,0.025957653414139092,0.0334077277165574,0.030083059956725066,0.03655460940517195,0.02622402008648347,0.23772241992882562,0.43293492695883135,0.1296928327645051,13.8088,0.9133,0.938,14.7699,26.39344,67.70526543849316,12.303,41.4466,7.9856,1.0392,62.7744,,cpu,7566,682,0.019561194818926778,0.21700879765395895,2793,242,0.023630504833512353,0.2727272727272727,3379,398,0.030482391240011838,0.25879396984924624,600,83,0.028333333333333332,0.20481927710843373,710,695,0.505338078291815,0.4704225352112676,0.0
+```
+
+### `results/summary_tables/20261212_223630/run.json`
+
+```json
+{
+  "run_name": "20261212_223630",
+  "summarized": "2026-12-13T02:17:04",
+  "runs": 102,
+  "git_commit": "3c2ee84",
+  "hardware": {
+    "os": "Windows 11",
+    "python_version": "3.14.8",
+    "torch_version": "2.15.0+cu132",
+    "active_device": "cuda",
+    "cuda_available": true,
+    "mps_available": false,
+    "mps_fallback": true,
+    "cpu": "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD",
+    "cpu_cores_physical": 6,
+    "cpu_cores_logical": 12,
+    "ram_total_gb": 15.9,
+    "cuda_version": "13.2",
+    "gpu_name": "NVIDIA GeForce RTX 3060 Ti",
+    "vram_total_gb": 8.0
+  },
+  "arguments": {
+    "source": "all",
+    "identifiers": [
+      "ocr",
+      "phash",
+      "sift",
+      "orb",
+      "sift_exhaustive",
+      "orb_exhaustive",
+      "dinov3",
+      "radio",
+      "dinov3_cpu",
+      "radio_cpu"
+    ],
+    "sweep": [
+      "blur",
+      "tilt",
+      "glare",
+      "occlusion"
+    ],
+    "sweep_identifiers": [
+      "ocr",
+      "phash",
+      "sift",
+      "orb",
+      "dinov3",
+      "radio"
+    ],
+    "detectors": [
+      "classical",
+      "yolo_obb"
+    ],
+    "pipeline_identifiers": [
+      null,
+      "phash",
+      "orb",
+      "dinov3"
+    ],
+    "split": "test",
+    "limit": null,
+    "scene_limit": null,
+    "warmup": null,
+    "exhaustive_limit": 100,
+    "exhaustive_warmup": 1,
+    "seed": 0,
+    "run_name": "20261212_223630",
+    "resume": false,
+    "summarize_only": false,
+    "dry_run": false
+  }
+}
+```
+
+### `results/summary_tables/20261212_223630/startup.csv`
+
+```csv
+kind,model,device,load_ms,first_call_ms,startup_ms,warm_median_ms,cold_vs_warm
+detector,classical,cpu,12.303,41.4466,53.7496,13.7884,3.0059035130979663
+detector,yolo_obb,cuda,257.414,1110.3281,1367.7421,53.260000000000005,20.847316935786704
+identifier,phash,cpu,12.0119,9.222,21.2339,0.8655,10.655112651646446
+identifier,dinov3_cpu,cpu,81.9977,73.0416,155.0393,36.01765,2.027939079867787
+identifier,orb,cpu,264.3282,285.9846,550.3127999999999,29.18875,9.79776797567556
+identifier,ocr,cpu,436.1838,243.0353,679.2191,98.05855,2.4784712806787375
+identifier,dinov3,cuda,499.9911,242.662,742.6531,11.419699999999999,21.24941986216801
+identifier,radio_cpu,cpu,511.4374,324.4464,835.8838000000001,266.9374,1.215440024515111
+identifier,sift,cpu,938.8036,189.292,1128.0955999999999,95.0535,1.9914258812142636
+identifier,radio,cuda,1340.2215,59.6237,1399.8452000000002,12.16335,4.9019143574755315
+identifier,orb_exhaustive,cpu,64.4045,11401.3165,11465.721000000001,6157.8405999999995,1.8515121193621027
+identifier,sift_exhaustive,cpu,557.3461,41788.8862,42346.2323,18249.031450000002,2.289923512625652
+```
+
+### `results/summary_tables/20261212_223630/sweeps.csv`
+
+```csv
+identifier,corruption,level,n,top1,top1_lo,top1_hi,top5,top5_lo,top5_hi,name_top1,shortlist_recall,coverage,conf_precision,median_ms,p95_ms
+dinov3,blur,0.0,2000,0.8895,0.8765,0.904,0.976,0.969,0.9825,0.9665,,0.7895,0.9252691576947435,11.419699999999999,12.528945
+dinov3,blur,3.0,2000,0.89,0.8769875,0.9045,0.9765,0.97,0.983,0.9675,,0.785,0.9248407643312102,11.3955,12.207064999999998
+dinov3,blur,7.0,2000,0.8875,0.8745,0.901,0.9745,0.9675,0.981,0.9635,,0.7435,0.9233355749831876,11.399049999999999,12.05978
+dinov3,blur,11.0,2000,0.8835,0.8699875,0.8975,0.9705,0.9625,0.9775,0.9585,,0.6735,0.9242761692650334,11.3512,11.967115
+dinov3,blur,15.0,2000,0.8705,0.8554875000000001,0.8855,0.9665,0.9575,0.974,0.95,,0.5365,0.9179869524697111,11.36335,12.0603
+dinov3,glare,0.0,2000,0.8895,0.8765,0.904,0.976,0.969,0.9825,0.9665,,0.7895,0.9252691576947435,11.419699999999999,12.528945
+dinov3,glare,0.2,2000,0.89,0.8759875,0.9035124999999999,0.9765,0.97,0.983,0.9665,,0.7765,0.9253058596265293,13.3574,13.724414999999999
+dinov3,glare,0.4,2000,0.8875,0.8735,0.9025,0.977,0.9705,0.9835,0.9665,,0.73,0.9191780821917809,13.35075,13.85198
+dinov3,glare,0.6,2000,0.8825,0.8685,0.898,0.9765,0.97,0.983,0.9625,,0.626,0.9161341853035144,13.3483,13.961419999999999
+dinov3,occlusion,0.0,2000,0.8895,0.8765,0.904,0.976,0.969,0.9825,0.9665,,0.7895,0.9252691576947435,11.419699999999999,12.528945
+dinov3,occlusion,0.1,2000,0.873,0.858,0.8870125,0.9745,0.9675,0.9815,0.9595,,0.689,0.9129172714078374,11.58285,12.41166
+dinov3,occlusion,0.2,2000,0.861,0.8455,0.8765,0.9615,0.9525,0.9695,0.9445,,0.5045,0.9157581764122894,11.55685,12.345925
+dinov3,occlusion,0.3,2000,0.813,0.7959875000000001,0.8310124999999999,0.922,0.909,0.9335,0.895,,0.36,0.9125,11.5662,12.46654
+dinov3,tilt,0.0,2000,0.8895,0.8765,0.904,0.976,0.969,0.9825,0.9665,,0.7895,0.9252691576947435,11.419699999999999,12.528945
+dinov3,tilt,10.0,2000,0.8895,0.876,0.9035124999999999,0.9785,0.972,0.9845,0.9675,,0.783,0.9240102171136654,11.3619,12.77393
+dinov3,tilt,15.0,2000,0.8875,0.8744875000000001,0.902,0.9785,0.972,0.9845,0.968,,0.7825,0.921405750798722,11.3713,12.799479999999997
+dinov3,tilt,25.0,2000,0.887,0.8735,0.9015,0.9785,0.972,0.9845,0.967,,0.781,0.9225352112676056,11.3451,12.514255
+dinov3,tilt,35.0,2000,0.883,0.8699875,0.8975124999999999,0.9785,0.972,0.9845,0.966,,0.779,0.917201540436457,11.3732,12.194585
+ocr,blur,0.0,2000,0.608,0.5875,0.6305,0.6485,0.628,0.669,0.7555,,0.7065,0.7926397735314933,98.05855,221.86940499999997
+ocr,blur,3.0,2000,0.5645,0.5434875,0.5865,0.62,0.5995,0.6420125,0.6905,,0.636,0.7995283018867925,95.49005,214.13148999999993
+ocr,blur,7.0,2000,0.296,0.2765,0.3155,0.456,0.4355,0.4765,0.352,,0.2765,0.7739602169981917,83.87315000000001,165.271785
+ocr,blur,11.0,2000,0.2055,0.189,0.2235,0.307,0.287,0.327,0.2405,,0.208,0.7788461538461539,74.7179,122.32318
+ocr,blur,15.0,2000,0.1065,0.0945,0.1205,0.124,0.1105,0.1385125,0.1185,,0.122,0.7786885245901639,57.914950000000005,102.002875
+ocr,glare,0.0,2000,0.608,0.5875,0.6305,0.6485,0.628,0.669,0.7555,,0.7065,0.7926397735314933,98.05855,221.86940499999997
+ocr,glare,0.2,2000,0.6065,0.5859875,0.629,0.6465,0.6264875,0.6675,0.7535,,0.704,0.7919034090909091,91.36165,215.154195
+ocr,glare,0.4,2000,0.6045,0.5839875,0.628,0.643,0.6229875,0.6640125,0.75,,0.7035,0.7903340440653873,91.60810000000001,212.891665
+ocr,glare,0.6,2000,0.593,0.5714875,0.615,0.634,0.6139875,0.656,0.737,,0.694,0.7903458213256485,90.3454,211.18773
+ocr,occlusion,0.0,2000,0.608,0.5875,0.6305,0.6485,0.628,0.669,0.7555,,0.7065,0.7926397735314933,98.05855,221.86940499999997
+ocr,occlusion,0.1,2000,0.573,0.552,0.5960125,0.6185,0.5979875,0.64,0.7105,,0.651,0.7864823348694316,91.52529999999999,195.37944
+ocr,occlusion,0.2,2000,0.4805,0.458,0.5035,0.516,0.494475,0.539,0.597,,0.5705,0.7563540753724802,88.40315000000001,180.39401999999998
+ocr,occlusion,0.3,2000,0.4255,0.4035,0.448,0.462,0.439,0.485,0.529,,0.5035,0.7487586891757696,83.79615,161.503
+ocr,tilt,0.0,2000,0.608,0.5875,0.6305,0.6485,0.628,0.669,0.7555,,0.7065,0.7926397735314933,98.05855,221.86940499999997
+ocr,tilt,10.0,2000,0.5825,0.5614875,0.6055,0.633,0.613,0.653,0.7175,,0.664,0.7914156626506024,94.82794999999999,227.576535
+ocr,tilt,15.0,2000,0.578,0.557,0.6005125,0.6295,0.6094875000000001,0.651,0.712,,0.66,0.7886363636363637,96.1875,228.95589999999999
+ocr,tilt,25.0,2000,0.57,0.5484875,0.593,0.625,0.604,0.6460125,0.6995,,0.656,0.7888719512195121,95.60235,221.93894999999998
+ocr,tilt,35.0,2000,0.5695,0.5475,0.5915,0.6255,0.6039875,0.6470125,0.6965,,0.637,0.804552590266876,94.69630000000001,225.418255
+orb,blur,0.0,2000,0.9445,0.934,0.9545,0.989,0.9845,0.9935,0.994,0.9895,0.9995,0.9449724862431216,29.18875,77.71358
+orb,blur,3.0,2000,0.9325,0.9219875000000001,0.9435,0.9845,0.9795,0.99,0.9905,0.9845,0.998,0.9343687374749499,26.5321,66.89937499999999
+orb,blur,7.0,2000,0.9245,0.913,0.936,0.9775,0.9709875,0.984,0.986,0.9775,0.9935,0.9305485656768998,25.034,59.242485
+orb,blur,11.0,2000,0.901,0.8889875,0.915,0.956,0.947,0.9655,0.969,0.9615,0.9805,0.918918918918919,19.692050000000002,51.313705
+orb,blur,15.0,2000,0.84,0.824,0.8555125,0.894,0.88,0.9075,0.92,0.921,0.925,0.9081081081081082,9.48805,27.834535
+orb,glare,0.0,2000,0.9445,0.934,0.9545,0.989,0.9845,0.9935,0.994,0.9895,0.9995,0.9449724862431216,29.18875,77.71358
+orb,glare,0.2,2000,0.9385,0.9285,0.9485,0.984,0.9785,0.9895,0.991,0.9845,0.9975,0.9408521303258145,30.46825,80.89153999999998
+orb,glare,0.4,2000,0.9255,0.9144875,0.937,0.976,0.9694875000000001,0.9825,0.985,0.9765,0.9965,0.9287506271951831,30.731650000000002,80.302365
+orb,glare,0.6,2000,0.91,0.897,0.9225,0.962,0.9539875,0.97,0.972,0.963,0.9935,0.9159536990437847,31.0176,81.16735
+orb,occlusion,0.0,2000,0.9445,0.934,0.9545,0.989,0.9845,0.9935,0.994,0.9895,0.9995,0.9449724862431216,29.18875,77.71358
+orb,occlusion,0.1,2000,0.941,0.931,0.951,0.9835,0.978,0.989,0.9895,0.9845,0.998,0.9428857715430862,27.797649999999997,72.33517
+orb,occlusion,0.2,2000,0.9365,0.925,0.9470124999999999,0.9775,0.971,0.9840125,0.9825,0.978,0.9975,0.9388471177944863,26.08765,70.26741
+orb,occlusion,0.3,2000,0.9195,0.907,0.9320125,0.969,0.961,0.977,0.9735,0.9705,0.994,0.9250503018108652,24.458849999999998,66.86072999999999
+orb,tilt,0.0,2000,0.9445,0.934,0.9545,0.989,0.9845,0.9935,0.994,0.9895,0.9995,0.9449724862431216,29.18875,77.71358
+orb,tilt,10.0,2000,0.942,0.9315,0.9520124999999999,0.9875,0.9825,0.9925,0.9925,0.9875,0.9995,0.9424712356178089,27.420650000000002,72.10925499999999
+orb,tilt,15.0,2000,0.9415,0.9314875,0.9515,0.988,0.9835,0.9925,0.993,0.988,0.9995,0.9419709854927464,27.7425,71.95678
+orb,tilt,25.0,2000,0.9345,0.9239875000000001,0.9445,0.9845,0.9794875000000001,0.9895,0.99,0.985,0.998,0.9363727454909819,27.1662,70.67215499999999
+orb,tilt,35.0,2000,0.938,0.927,0.9485,0.985,0.98,0.99,0.9895,0.985,0.9995,0.9384692346173087,27.176650000000002,71.95998999999999
+phash,blur,0.0,2000,0.5905,0.5695,0.611,0.7385,0.7184875000000001,0.757,0.6345,,0.895,0.647486033519553,0.8655,0.901705
+phash,blur,3.0,2000,0.5875,0.566,0.6080125,0.7395,0.719,0.7575,0.6315,,0.895,0.6441340782122905,0.9768,1.03742
+phash,blur,7.0,2000,0.589,0.5679875,0.6095125,0.7395,0.7184875000000001,0.7585,0.633,,0.894,0.6470917225950783,0.9749,1.0444799999999999
+phash,blur,11.0,2000,0.59,0.5685,0.6105,0.7395,0.7189875,0.758,0.634,,0.8945,0.6484069312465064,0.97415,1.03256
+phash,blur,15.0,2000,0.589,0.568,0.6105,0.739,0.7184875000000001,0.758,0.6325,,0.8955,0.6460078168620882,0.9839,1.525845
+phash,glare,0.0,2000,0.5905,0.5695,0.611,0.7385,0.7184875000000001,0.757,0.6345,,0.895,0.647486033519553,0.8655,0.901705
+phash,glare,0.2,2000,0.552,0.529,0.575,0.723,0.7029875,0.7415,0.593,,0.891,0.6094276094276094,1.0387,1.12822
+phash,glare,0.4,2000,0.481,0.4575,0.504,0.67,0.6485,0.691,0.522,,0.8825,0.5325779036827195,1.04455,1.24603
+phash,glare,0.6,2000,0.3885,0.3679875,0.41,0.5735,0.5515,0.5945,0.419,,0.8575,0.43615160349854226,0.9767,1.14132
+phash,occlusion,0.0,2000,0.5905,0.5695,0.611,0.7385,0.7184875000000001,0.757,0.6345,,0.895,0.647486033519553,0.8655,0.901705
+phash,occlusion,0.1,2000,0.2215,0.204,0.2405,0.3515,0.3315,0.3715,0.2415,,0.7305,0.27446954140999313,0.9227,1.015015
+phash,occlusion,0.2,2000,0.104,0.09,0.11751249999999998,0.212,0.1944875,0.231,0.1155,,0.6355,0.13375295043273014,0.90755,1.1237199999999998
+phash,occlusion,0.3,2000,0.0725,0.0615,0.084,0.1445,0.129,0.159,0.079,,0.536,0.08675373134328358,0.90885,1.0167
+phash,tilt,0.0,2000,0.5905,0.5695,0.611,0.7385,0.7184875000000001,0.757,0.6345,,0.895,0.647486033519553,0.8655,0.901705
+phash,tilt,10.0,2000,0.591,0.5695,0.6110125,0.739,0.7184875000000001,0.757,0.6345,,0.8935,0.6485730274202575,0.9636,1.04972
+phash,tilt,15.0,2000,0.5915,0.5699875,0.6125,0.741,0.7205,0.7595,0.6355,,0.894,0.6493288590604027,0.9623,1.0083149999999999
+phash,tilt,25.0,2000,0.591,0.5694875,0.612,0.739,0.7185,0.7575,0.6355,,0.894,0.6482102908277405,0.9609,1.05791
+phash,tilt,35.0,2000,0.589,0.5675,0.61,0.7395,0.719,0.7575124999999999,0.6325,,0.895,0.6458100558659218,0.95915,1.014535
+radio,blur,0.0,2000,0.853,0.837,0.868,0.9705,0.9625,0.9775,0.9535,,0.7165,0.8848569434752268,12.16335,12.41324
+radio,blur,3.0,2000,0.8575,0.8415,0.8725,0.9675,0.9594875,0.9745125,0.951,,0.699,0.894134477825465,12.217600000000001,13.289885
+radio,blur,7.0,2000,0.8315,0.815,0.8485,0.9545,0.9445,0.9635,0.935,,0.635,0.8763779527559055,12.2159,12.796825
+radio,blur,11.0,2000,0.799,0.7815,0.8165,0.9405,0.93,0.95,0.9035,,0.449,0.8652561247216035,12.2003,12.741335000000001
+radio,blur,15.0,2000,0.7585,0.7404875000000001,0.7775,0.9145,0.9019875,0.926,0.855,,0.159,0.8490566037735849,12.21325,12.640915
+radio,glare,0.0,2000,0.853,0.837,0.868,0.9705,0.9625,0.9775,0.9535,,0.7165,0.8848569434752268,12.16335,12.41324
+radio,glare,0.2,2000,0.8505,0.835,0.866,0.97,0.9615,0.977,0.953,,0.705,0.8822695035460993,14.149000000000001,14.838455
+radio,glare,0.4,2000,0.8515,0.8364875,0.8660125,0.97,0.9615,0.977,0.951,,0.681,0.8854625550660793,14.12195,14.594555
+radio,glare,0.6,2000,0.849,0.834,0.864,0.9665,0.958,0.974,0.9465,,0.6575,0.8866920152091254,14.1539,14.632135
+radio,occlusion,0.0,2000,0.853,0.837,0.868,0.9705,0.9625,0.9775,0.9535,,0.7165,0.8848569434752268,12.16335,12.41324
+radio,occlusion,0.1,2000,0.8375,0.8214875,0.854,0.96,0.9514875,0.968,0.942,,0.6355,0.8827694728560189,12.1725,12.746215
+radio,occlusion,0.2,2000,0.7995,0.7814875,0.8165125,0.929,0.917,0.9405,0.8955,,0.4955,0.8779011099899092,12.1559,12.647215
+radio,occlusion,0.3,2000,0.727,0.7065,0.7460125,0.87,0.8555,0.885,0.812,,0.3165,0.8799368088467614,12.1084,12.446095
+radio,tilt,0.0,2000,0.853,0.837,0.868,0.9705,0.9625,0.9775,0.9535,,0.7165,0.8848569434752268,12.16335,12.41324
+radio,tilt,10.0,2000,0.845,0.8294875,0.861,0.97,0.962,0.977,0.9495,,0.73,0.8808219178082192,12.26675,12.79764
+radio,tilt,15.0,2000,0.846,0.8305,0.862,0.968,0.9595,0.975,0.9495,,0.735,0.882312925170068,12.2558,12.66897
+radio,tilt,25.0,2000,0.8465,0.831,0.8620125,0.968,0.96,0.975,0.949,,0.739,0.8843031123139378,12.26065,12.71541
+radio,tilt,35.0,2000,0.845,0.829,0.8610125,0.9665,0.9585,0.974,0.9475,,0.738,0.8827913279132791,12.2629,12.66486
+sift,blur,0.0,2000,0.9765,0.969,0.983,0.998,0.996,0.9995,0.998,0.998,1.0,0.9765,95.0535,183.156825
+sift,blur,3.0,2000,0.9785,0.972,0.985,0.9975,0.995,0.9995,0.998,0.9975,1.0,0.9785,83.59105,153.92415499999998
+sift,blur,7.0,2000,0.9605,0.952,0.969,0.9955,0.9925,0.9985,0.9955,0.9955,1.0,0.9605,70.34774999999999,109.43747
+sift,blur,11.0,2000,0.951,0.9414875,0.9605,0.9895,0.985,0.9935,0.986,0.992,0.9955,0.9552988448016072,53.403099999999995,87.09263999999999
+sift,blur,15.0,2000,0.915,0.9025,0.927,0.9625,0.9545,0.9705125,0.9645,0.971,0.977,0.9365404298874105,38.5364,63.361615
+sift,glare,0.0,2000,0.9765,0.969,0.983,0.998,0.996,0.9995,0.998,0.998,1.0,0.9765,95.0535,183.156825
+sift,glare,0.2,2000,0.9795,0.9725,0.9855,0.9975,0.995,0.9995,0.998,0.9975,1.0,0.9795,91.5579,182.98936999999998
+sift,glare,0.4,2000,0.979,0.972,0.985,0.996,0.993,0.9985,0.997,0.996,1.0,0.979,90.80475,176.25343
+sift,glare,0.6,2000,0.978,0.9715,0.9845,0.996,0.993,0.9985,0.997,0.996,0.9995,0.9784892446223111,88.05935,171.67531
+sift,occlusion,0.0,2000,0.9765,0.969,0.983,0.998,0.996,0.9995,0.998,0.998,1.0,0.9765,95.0535,183.156825
+sift,occlusion,0.1,2000,0.9715,0.9635,0.9785,0.997,0.9945,0.9990125,0.9955,0.997,0.9995,0.9719859929964982,93.7087,184.897835
+sift,occlusion,0.2,2000,0.9705,0.9629875,0.9775,0.995,0.9915,0.998,0.993,0.995,0.999,0.9714714714714715,91.41385,178.22244999999998
+sift,occlusion,0.3,2000,0.9615,0.953,0.9695,0.99,0.9855,0.9940125,0.99,0.991,0.998,0.9634268537074149,88.90110000000001,175.952345
+sift,tilt,0.0,2000,0.9765,0.969,0.983,0.998,0.996,0.9995,0.998,0.998,1.0,0.9765,95.0535,183.156825
+sift,tilt,10.0,2000,0.9795,0.9734875000000001,0.9855,0.998,0.996,0.9995,0.9985,0.998,1.0,0.9795,85.8583,164.73357999999996
+sift,tilt,15.0,2000,0.9765,0.969,0.983,0.998,0.996,0.9995,0.9985,0.998,1.0,0.9765,85.98515,157.783645
+sift,tilt,25.0,2000,0.9755,0.9685,0.9820125,0.998,0.996,0.9995,0.9985,0.998,1.0,0.9755,85.6045,158.77596999999997
+sift,tilt,35.0,2000,0.9745,0.967,0.9815,0.998,0.9955,0.9995,0.9975,0.998,1.0,0.9745,85.1293,149.73541499999996
+```
+
+### `results/summary_tables/20261212_223630/sweeps_top1.csv`
+
+```csv
+identifier,blur_0,blur_3,blur_7,blur_11,blur_15,glare_0,glare_0.2,glare_0.4,glare_0.6,occlusion_0,occlusion_0.1,occlusion_0.2,occlusion_0.3,tilt_0,tilt_10,tilt_15,tilt_25,tilt_35
+dinov3,0.8895,0.89,0.8875,0.8835,0.8705,0.8895,0.89,0.8875,0.8825,0.8895,0.873,0.861,0.813,0.8895,0.8895,0.8875,0.887,0.883
+ocr,0.608,0.5645,0.296,0.2055,0.1065,0.608,0.6065,0.6045,0.593,0.608,0.573,0.4805,0.4255,0.608,0.5825,0.578,0.57,0.5695
+orb,0.9445,0.9325,0.9245,0.901,0.84,0.9445,0.9385,0.9255,0.91,0.9445,0.941,0.9365,0.9195,0.9445,0.942,0.9415,0.9345,0.938
+phash,0.5905,0.5875,0.589,0.59,0.589,0.5905,0.552,0.481,0.3885,0.5905,0.2215,0.104,0.0725,0.5905,0.591,0.5915,0.591,0.589
+radio,0.853,0.8575,0.8315,0.799,0.7585,0.853,0.8505,0.8515,0.849,0.853,0.8375,0.7995,0.727,0.853,0.845,0.846,0.8465,0.845
+sift,0.9765,0.9785,0.9605,0.951,0.915,0.9765,0.9795,0.979,0.978,0.9765,0.9715,0.9705,0.9615,0.9765,0.9795,0.9765,0.9755,0.9745
+```
+
+### `results/summary_tables/20261212_223630/sweeps_top5.csv`
+
+```csv
+identifier,blur_0,blur_3,blur_7,blur_11,blur_15,glare_0,glare_0.2,glare_0.4,glare_0.6,occlusion_0,occlusion_0.1,occlusion_0.2,occlusion_0.3,tilt_0,tilt_10,tilt_15,tilt_25,tilt_35
+dinov3,0.976,0.9765,0.9745,0.9705,0.9665,0.976,0.9765,0.977,0.9765,0.976,0.9745,0.9615,0.922,0.976,0.9785,0.9785,0.9785,0.9785
+ocr,0.6485,0.62,0.456,0.307,0.124,0.6485,0.6465,0.643,0.634,0.6485,0.6185,0.516,0.462,0.6485,0.633,0.6295,0.625,0.6255
+orb,0.989,0.9845,0.9775,0.956,0.894,0.989,0.984,0.976,0.962,0.989,0.9835,0.9775,0.969,0.989,0.9875,0.988,0.9845,0.985
+phash,0.7385,0.7395,0.7395,0.7395,0.739,0.7385,0.723,0.67,0.5735,0.7385,0.3515,0.212,0.1445,0.7385,0.739,0.741,0.739,0.7395
+radio,0.9705,0.9675,0.9545,0.9405,0.9145,0.9705,0.97,0.97,0.9665,0.9705,0.96,0.929,0.87,0.9705,0.97,0.968,0.968,0.9665
+sift,0.998,0.9975,0.9955,0.9895,0.9625,0.998,0.9975,0.996,0.996,0.998,0.997,0.995,0.99,0.998,0.998,0.998,0.998,0.998
+```
+
+### `results/summary_tables/startup_20261213_021713/startup_cold.csv`
+
+```csv
+model,kind,device,repeat,order,cache,interpreter_ms,import_ms,device_init_ms,db_ms,load_ms,first_call_ms,startup_ms,process_ms,warm_median_ms,ram_start_mb,ram_after_import_mb,ram_before_load_mb,ram_after_load_mb,ram_after_first_mb,ram_after_warm_mb,ram_load_mb,ram_model_mb,ram_peak_mb,gpu_resident_mb,gpu_peak_mb,warm_calls
+classical,detector,cpu,1,12,warm (primed),51.40972137451172,2166.0585000008723,0.0022999993234407157,0.0,1.5089000007719733,38.83230000064941,2206.402000001617,2257.811721376129,13.929650000136462,24.06640625,587.86328125,593.1796875,593.19921875,610.80859375,613.046875,0.01953125,19.8671875,620.46875,,,20
+classical,detector,cpu,2,23,warm (primed),76.14970207214355,2192.0692999992752,0.0021999985619913787,0.0,1.364000001558452,39.218400001118425,2232.653900000514,2308.8036020726577,13.983449999614095,24.1640625,587.85546875,593.2890625,593.30859375,611.1796875,613.48828125,0.01953125,20.19921875,620.91015625,,,20
+classical,detector,cpu,3,38,warm (primed),50.6894588470459,2135.672700000214,0.002200000380980782,0.0,1.3837000005878508,39.01380000024801,2176.0724000014307,2226.7618588484765,13.93389999975625,24.29296875,587.70703125,592.99609375,593.015625,610.12890625,612.75,0.01953125,19.75390625,620.171875,,,20
+classical,detector,cpu,4,43,warm (primed),49.47662353515625,2129.9653999994916,0.002300001142430119,0.0,1.3855999986844836,39.20250000010128,2170.55579999942,2220.032423534576,14.461550000305579,24.2421875,588.21875,593.6640625,593.68359375,609.98046875,613.75,0.01953125,20.0859375,621.171875,,,20
+classical,detector,cpu,5,59,warm (primed),65.81449508666992,2148.899399999209,0.002099999619531445,0.0,1.5648999997210922,39.25820000040403,2189.7245999989536,2255.5390950856236,14.026200000444078,24.1640625,587.87890625,593.34375,593.36328125,611.50390625,613.75390625,0.01953125,20.41015625,621.1796875,,,20
+yolo_obb,detector,cuda,1,19,warm (primed),51.0101318359375,2164.280699998926,86.84709999943152,0.0,183.24269999902754,2385.0485000002664,4819.418999997652,4870.429131833589,13.126300000294577,24.28125,587.70703125,709.47265625,738.26953125,1790.41015625,1795.00390625,28.796875,1085.53125,1795.03125,0.0,41.1220703125,20
+yolo_obb,detector,cuda,2,21,warm (primed),55.51481246948242,2150.739500000782,82.42429999882006,0.0,179.81049999980314,2395.8055000002787,4808.779799999684,4864.294612469166,12.855699999818171,24.1015625,588.203125,709.95703125,738.359375,1791.75390625,1794.6953125,28.40234375,1084.73828125,1794.71875,0.0,41.1220703125,20
+yolo_obb,detector,cuda,3,33,warm (primed),50.95362663269043,2147.4956999991264,87.36130000033882,0.0,178.78249999921536,2380.401200000051,4794.040699998732,4844.994326631422,12.737850001030893,24.21875,588.27734375,710.0546875,737.56640625,1788.7109375,1793.5390625,27.51171875,1083.484375,1793.56640625,0.0,41.1220703125,20
+yolo_obb,detector,cuda,4,48,warm (primed),57.59263038635254,2153.771200000847,84.63430000119843,0.0,181.51860000034503,2395.355099999506,4815.279200001896,4872.871830388249,12.901200000669633,24.40234375,587.796875,709.61328125,737.11328125,1789.05859375,1793.48046875,27.5,1083.8671875,1793.48828125,0.0,41.1220703125,20
+yolo_obb,detector,cuda,5,58,warm (primed),51.0249137878418,2162.1487000011257,89.21749999899475,0.0,185.78309999975318,2391.982299999654,4829.131599999528,4880.1565137873695,12.767899999744259,24.1640625,587.64453125,709.78515625,736.89453125,1788.5625,1794.07421875,27.109375,1084.2890625,1794.08203125,0.0,41.1220703125,20
+dinov3,identifier,cuda,1,16,warm (primed),51.16915702819824,2118.347099998573,85.94879999873228,7.87549999949988,3602.566099998512,196.14419999925303,6010.88169999457,6062.0508570227685,11.302849999992759,23.9921875,588.34375,708.33984375,902.96875,1297.61328125,1300.6171875,194.62890625,592.27734375,1300.6171875,83.259765625,93.66357421875,20
+dinov3,identifier,cuda,2,22,warm (primed),63.49921226501465,2157.6014999991457,85.8805999996548,7.781300000715419,3600.8469999997033,196.1081000008562,6048.218500000075,6111.71771226509,11.346149999553745,23.98828125,587.5078125,708.0234375,901.8671875,1297.12890625,1300.12109375,193.84375,592.09765625,1300.12109375,83.259765625,93.66357421875,20
+dinov3,identifier,cuda,3,40,warm (primed),50.61483383178711,2156.265199999325,87.17719999913243,7.965699998749187,3622.172800000044,196.6532999995252,6070.234199996776,6120.849033828563,11.661149999781628,24.14453125,588.17578125,708.81640625,902.0,1295.7890625,1298.7890625,193.18359375,589.97265625,1298.7890625,83.259765625,93.66357421875,20
+dinov3,identifier,cuda,4,47,warm (primed),60.3175163269043,2145.4018000004,88.93329999955313,7.51970000055735,3605.4266000010102,196.05070000034175,6043.332100001862,6103.649616328767,11.910700000953511,24.41796875,587.5546875,708.02734375,901.95703125,1296.30078125,1299.3046875,193.9296875,591.27734375,1299.3046875,83.259765625,93.66357421875,20
+dinov3,identifier,cuda,5,51,warm (primed),56.57196044921875,2160.2990999999747,81.35819999915839,7.656199999473756,3587.833800000226,197.35899999977846,6034.506299998611,6091.07826044783,11.35124999927939,24.2421875,587.86328125,708.63671875,899.83203125,1295.07421875,1297.921875,191.1953125,589.28515625,1297.921875,83.259765625,93.66357421875,20
+dinov3_cpu,identifier,cpu,1,20,warm (primed),54.85677719116211,2157.7359000002616,0.0022999993234407157,7.081600000674371,3553.3049999994546,39.63990000011108,5757.764699999825,5812.621477190987,31.878999999207736,24.203125,587.33203125,591.1171875,866.59765625,881.15234375,884.125,275.48046875,293.0078125,884.125,,,20
+dinov3_cpu,identifier,cpu,2,24,warm (primed),51.688194274902344,2126.291599999604,0.002099999619531445,7.22219999988738,3589.4344999996974,36.38979999959702,5759.340199998405,5811.028394273308,36.49494999990566,24.37890625,588.140625,591.87109375,867.4609375,881.71875,884.68359375,275.58984375,292.8125,884.68359375,,,20
+dinov3_cpu,identifier,cpu,3,37,warm (primed),56.31375312805176,2150.261499999033,0.0025000008463393897,7.132499998988351,3558.885200000077,31.275299999833805,5747.556999998778,5803.87075312683,36.17865000069287,24.3125,587.87109375,591.609375,866.8046875,881.71875,884.69140625,275.1953125,293.08203125,884.69140625,,,20
+dinov3_cpu,identifier,cpu,4,49,warm (primed),62.98351287841797,2144.7313000007853,0.0024000000848900527,7.144499999412801,3559.987299999193,43.42980000001262,5755.295299999489,5818.278812877907,33.51604999988922,24.234375,587.2890625,591.16796875,867.58203125,882.1640625,885.26953125,276.4140625,294.1015625,885.26953125,,,20
+dinov3_cpu,identifier,cpu,5,54,warm (primed),50.554752349853516,2140.355899999122,0.001999998858082108,7.409800000459654,3605.480800000805,43.93290000007255,5797.181399999317,5847.736152349171,35.65170000001672,24.24609375,587.68359375,591.44140625,866.66015625,881.13671875,884.25390625,275.21875,292.8125,884.25390625,,,20
+ocr,identifier,cpu,1,18,warm (primed),51.441192626953125,2170.1115000014397,0.0021000014385208488,7.139600000300561,443.7089000002743,250.02029999996012,2870.982400003413,2922.4235926303663,58.904799999254465,24.26171875,587.96484375,591.78125,609.3828125,682.41015625,682.44921875,17.6015625,90.66796875,709.93359375,,,20
+ocr,identifier,cpu,2,25,warm (primed),50.99320411682129,2157.1232000005693,0.002200000380980782,7.203999999546795,438.85279999994964,241.23660000077507,2844.418800001222,2895.412004118043,69.82870000138064,24.16015625,587.62890625,591.390625,609.359375,683.046875,683.078125,17.96875,91.6875,710.5625,,,20
+ocr,identifier,cpu,3,32,warm (primed),50.95863342285156,2156.076100000064,0.00270000055024866,7.250399999975343,440.2332000008755,247.5056000002951,2851.06800000176,2902.0266334246116,67.6520500001061,24.16796875,587.95703125,591.9453125,609.1015625,682.7421875,682.8125,17.15625,90.8671875,710.296875,,,20
+ocr,identifier,cpu,4,41,warm (primed),56.740760803222656,2116.6826999997284,0.002200000380980782,6.943399999727262,438.5925999995379,244.8311999996804,2807.052099999055,2863.7928608022776,69.33544999992591,24.25,587.98828125,591.70703125,608.90625,682.17578125,682.22265625,17.19921875,90.515625,709.70703125,,,20
+ocr,identifier,cpu,5,60,warm (primed),49.82447624206543,2117.3763000006147,0.002099999619531445,6.954399999813177,441.3383999999496,237.24530000072264,2802.9165000007197,2852.740976242785,69.99184999949648,24.23828125,587.94921875,591.671875,609.25390625,682.70703125,682.73828125,17.58203125,91.06640625,710.22265625,,,20
+orb,identifier,cpu,1,15,warm (primed),55.79209327697754,2145.998200001486,0.002200000380980782,7.057099999656202,156.32949999962875,204.32599999912782,2513.71300000028,2569.5050932772574,105.8038499995746,24.24609375,587.33203125,591.296875,789.1328125,892.41015625,893.6875,197.8359375,302.390625,894.7578125,,,20
+orb,identifier,cpu,2,29,warm (primed),50.71759223937988,2139.4659000015963,0.002099999619531445,7.254399999510497,155.6988000011188,211.70840000013413,2514.1296000019793,2564.847192241359,105.86229999989882,24.07421875,587.5390625,591.41796875,788.6953125,892.28515625,893.2265625,197.27734375,301.80859375,894.296875,,,20
+orb,identifier,cpu,3,34,warm (primed),63.53282928466797,2136.4345000001776,0.002099999619531445,6.9370000001072185,155.88560000105645,214.3541000004916,2513.6133000014524,2577.1461292861204,105.86679999960324,24.171875,587.765625,591.44921875,788.56640625,891.31640625,892.28515625,197.1171875,300.8359375,893.35546875,,,20
+orb,identifier,cpu,4,44,warm (primed),50.49562454223633,2119.856199999049,0.002099999619531445,6.944599999769707,156.92309999940335,212.57620000142197,2496.3021999992634,2546.7978245414997,105.66985000059503,23.91015625,587.859375,591.58984375,789.39453125,892.453125,893.5859375,197.8046875,301.99609375,894.65625,,,20
+orb,identifier,cpu,5,55,warm (primed),51.575660705566406,2156.207500000164,0.0024000000848900527,7.140299998354749,156.8757999993977,219.32740000011108,2539.5533999981126,2591.129060703679,105.29539999970439,23.90625,587.875,591.828125,788.8125,891.7578125,893.20703125,196.984375,301.37890625,894.27734375,,,20
+phash,identifier,cpu,1,13,warm (primed),50.4910945892334,2125.6267999997362,0.002599999788799323,7.064100000206963,15.606799999659415,202.06549999966228,2350.3657999990537,2400.856894588287,0.8220500003517373,24.0859375,587.7578125,591.43359375,592.80078125,615.125,615.66015625,1.3671875,24.2265625,615.66015625,,,20
+phash,identifier,cpu,2,26,warm (primed),50.25506019592285,2146.2996999998722,0.002200000380980782,6.986899999901652,15.68040000165638,202.87509999980102,2371.8443000016123,2422.099360197535,0.8225999999922351,24.45703125,587.78515625,591.55078125,592.96875,615.07421875,616.296875,1.41796875,24.74609375,616.296875,,,20
+phash,identifier,cpu,3,39,warm (primed),50.0788688659668,2121.6561000001093,0.002099999619531445,7.07709999915096,15.739100001155748,202.58219999959692,2347.0565999996325,2397.1354688655993,0.8331500002896064,23.90625,587.8671875,591.72265625,592.9921875,614.84765625,615.34375,1.26953125,23.62109375,615.34375,,,20
+phash,identifier,cpu,4,45,warm (primed),53.48610877990723,2123.999299999923,0.002200000380980782,7.042899998850771,15.654999999242136,201.89900000150374,2348.5983999999007,2402.084508779808,0.8228499991673743,24.2734375,587.62109375,591.1796875,592.36328125,614.60546875,615.83203125,1.18359375,24.65234375,615.83203125,,,20
+phash,identifier,cpu,5,52,warm (primed),57.65938758850098,2151.972999999998,0.002200000380980782,6.914499999766122,15.672999999878812,201.8222999995487,2376.3849999995728,2434.0443875880737,0.8264500002042041,23.90234375,587.828125,591.53515625,592.84765625,615.04296875,615.7578125,1.3125,24.22265625,615.7578125,,,20
+radio,identifier,cuda,1,14,warm (primed),50.340890884399414,2172.98590000064,91.10150000014983,7.659499999135733,4200.321300000724,165.11810000156402,6637.186300002213,6687.5271908866125,13.272350000079314,24.31640625,587.7421875,707.79296875,1257.62890625,1592.78515625,1593.73828125,549.8359375,885.9453125,1714.1328125,374.73193359375,396.39794921875,20
+radio,identifier,cuda,2,30,warm (primed),52.18863487243652,2139.6595999995043,86.49630000036268,7.608300000356394,4064.4840999993903,157.27259999948728,6455.520899999101,6507.7095348715375,12.726999999358668,23.984375,587.921875,708.421875,1257.44140625,1592.6953125,1593.64453125,549.01953125,885.22265625,1713.94921875,374.73193359375,396.39794921875,20
+radio,identifier,cuda,3,36,warm (primed),50.286293029785156,2137.0495000010123,87.78189999975439,7.8426999989460455,4050.243400000909,152.3157000010542,6435.233200001676,6485.519493031461,12.701799999376817,23.92578125,587.4296875,708.234375,1203.578125,1538.359375,1540.0234375,495.34375,831.7890625,1714.06640625,374.73193359375,396.39794921875,20
+radio,identifier,cuda,4,50,warm (primed),60.53948402404785,2137.6471999992646,87.93569999943429,7.796100000632578,4039.4751000003453,152.4437999996735,6425.29789999935,6485.837384023398,12.678550000600808,23.953125,587.84765625,708.53125,1256.88671875,1592.56640625,1593.5234375,548.35546875,884.9921875,1713.40234375,374.73193359375,396.39794921875,20
+radio,identifier,cuda,5,56,warm (primed),52.22129821777344,2144.267100000434,89.13890000076208,7.834800000637188,4088.6702999996487,168.52860000108194,6498.439700002564,6550.660998220337,13.92900000064401,24.31640625,587.75,708.25,1256.3359375,1592.1015625,1593.0546875,548.0859375,884.8046875,1712.83984375,374.73193359375,396.39794921875,20
+radio_cpu,identifier,cpu,1,11,warm (primed),63.15946578979492,2116.847499999494,0.002200000380980782,6.9948000000295,3981.448400001682,298.8170999997237,6404.11000000131,6467.269465791105,259.2876500002603,24.30859375,588.05859375,591.94140625,1250.2421875,1290.03515625,1294.35546875,658.30078125,702.4140625,1595.12109375,,,20
+radio_cpu,identifier,cpu,2,27,warm (primed),51.1929988861084,2126.95580000036,0.0025000008463393897,7.157900001402595,4011.7043999998714,237.93710000063584,6383.757700003116,6434.950698889224,247.04359999941516,24.3046875,587.4921875,591.21484375,1250.74609375,1292.01171875,1291.2890625,659.53125,700.07421875,1595.63671875,,,20
+radio_cpu,identifier,cpu,3,31,warm (primed),56.7774772644043,2162.9523999999947,0.0021999985619913787,7.019999999101856,3986.1950000013167,234.37509999894246,6390.544699997918,6447.322177262322,260.96045000122103,24.19140625,587.65625,591.40234375,1250.9765625,1294.09765625,1271.5703125,659.57421875,680.16796875,1595.8515625,,,20
+radio_cpu,identifier,cpu,4,46,warm (primed),49.93486404418945,2144.6661000009044,0.0022999993234407157,7.1213000010175165,3969.7718000006716,294.24569999900996,6415.807200000927,6465.742064045116,263.6976500007222,24.1953125,587.609375,591.48828125,1250.734375,1291.98828125,1290.84375,659.24609375,699.35546875,1595.61328125,,,20
+radio_cpu,identifier,cpu,5,57,warm (primed),56.005001068115234,2141.2377000015113,0.002099999619531445,7.060500000079628,3989.2445000004955,240.21139999968,6377.756200001386,6433.761201069501,243.43369999951392,24.03125,587.39453125,591.2265625,1251.83203125,1293.0234375,1291.890625,660.60546875,700.6640625,1596.71484375,,,20
+sift,identifier,cpu,1,17,warm (primed),57.24787712097168,2158.042999999452,0.002200000380980782,7.067799999276758,600.335900000573,181.9634000003134,2947.4122999999963,3004.660177120968,159.11850000065897,24.19921875,588.19921875,591.8046875,1712.89453125,1733.46875,1743.0703125,1121.08984375,1151.265625,1773.4921875,,,20
+sift,identifier,cpu,2,28,warm (primed),51.10526084899902,2179.242299998805,0.0022999993234407157,6.898900001033326,553.1727999987197,164.69789999973727,2904.0141999976186,2955.1194608466176,157.84780000012688,24.140625,588.2421875,591.796875,1713.75390625,1735.26171875,1744.37890625,1121.95703125,1152.58203125,1774.80078125,,,20
+sift,identifier,cpu,3,35,warm (primed),51.95879936218262,2145.8700000002864,0.002099999619531445,7.018799999059411,555.5772000006982,167.44920000019192,2875.9172999998555,2927.876099362038,158.22215000025608,24.05859375,587.51171875,591.47265625,1713.25390625,1733.1953125,1743.59765625,1121.78125,1152.125,1774.01953125,,,20
+sift,identifier,cpu,4,42,warm (primed),50.24909973144531,2116.8639000006806,0.002200000380980782,7.32129999960307,557.9362999997102,165.78560000016296,2847.9093000005378,2898.158399731983,158.24314999917988,23.99609375,588.25390625,591.98046875,1713.16796875,1733.87890625,1743.26171875,1121.1875,1151.28125,1773.68359375,,,20
+sift,identifier,cpu,5,53,warm (primed),50.20904541015625,2243.5091999996075,0.0022999993234407157,6.981200000154786,558.6041000005935,166.46969999965222,2975.5664999993314,3025.7755454094877,159.18764999969426,24.375,587.88671875,591.64453125,1713.26953125,1734.6875,1744.46875,1121.625,1152.82421875,1774.890625,,,20
+```
+
+### `results/summary_tables/startup_20261213_021713/startup_cold.json`
+
+```json
+{
+  "run_name": "startup_20261213_021713",
+  "summarized": "2026-12-13T02:23:43",
+  "children": 60,
+  "counted": 50,
+  "failed": 0,
+  "cache": "warm (primed)",
+  "git_commit": "3c2ee84",
+  "hardware": {
+    "os": "Windows 11",
+    "python_version": "3.14.8",
+    "torch_version": "2.15.0+cu132",
+    "active_device": "cpu",
+    "cuda_available": true,
+    "mps_available": false,
+    "mps_fallback": true,
+    "cpu": "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD",
+    "cpu_cores_physical": 6,
+    "cpu_cores_logical": 12,
+    "ram_total_gb": 15.9
+  },
+  "arguments": {
+    "models": [
+      "ocr",
+      "phash",
+      "sift",
+      "orb",
+      "dinov3",
+      "radio",
+      "dinov3_cpu",
+      "radio_cpu",
+      "classical",
+      "yolo_obb"
+    ],
+    "repeats": 5,
+    "warm_calls": 20,
+    "between_runs": null,
+    "no_prime": false,
+    "seed": 0,
+    "timeout": 900,
+    "run_name": "startup_20261213_021713",
+    "resume": false,
+    "summarize_only": false,
+    "dry_run": false,
+    "prime": true
+  }
+}
+```
+
+### `results/summary_tables/startup_20261213_021713/startup_cold_summary.csv`
+
+```csv
+kind,model,device,interpreter_ms,import_ms,device_init_ms,db_ms,load_ms,first_call_ms,startup_ms,process_ms,warm_median_ms,ram_after_import_mb,ram_load_mb,ram_model_mb,ram_peak_mb,gpu_resident_mb,gpu_peak_mb,startup_min_ms,startup_max_ms,n,cpu_twin,gpu_extra_startup_ms,saving_per_card_ms,breakeven_cards
+detector,classical,cpu,51.40972137451172,2148.899399999209,0.002200000380980782,0.0,1.3855999986844836,39.20250000010128,2189.7245999989536,2255.5390950856236,13.983449999614095,587.86328125,0.01953125,20.0859375,620.91015625,,,2170.55579999942,2232.653900000514,5,,,,
+detector,yolo_obb,cuda,51.0249137878418,2153.771200000847,86.84709999943152,0.0,181.51860000034503,2391.982299999654,4815.279200001896,4870.429131833589,12.855699999818171,587.796875,27.51171875,1084.2890625,1794.08203125,0.0,41.1220703125,4794.040699998732,4829.131599999528,5,,,,
+identifier,phash,cpu,50.4910945892334,2125.6267999997362,0.002200000380980782,7.042899998850771,15.672999999878812,202.06549999966228,2350.3657999990537,2402.084508779808,0.8228499991673743,587.78515625,1.3125,24.2265625,615.7578125,,,2347.0565999996325,2376.3849999995728,5,,,,
+identifier,orb,cpu,51.575660705566406,2139.4659000015963,0.002099999619531445,7.057099999656202,156.32949999962875,212.57620000142197,2513.71300000028,2569.5050932772574,105.8038499995746,587.765625,197.27734375,301.80859375,894.296875,,,2496.3021999992634,2539.5533999981126,5,,,,
+identifier,ocr,cpu,50.99320411682129,2156.076100000064,0.002200000380980782,7.139600000300561,440.2332000008755,244.8311999996804,2844.418800001222,2895.412004118043,69.33544999992591,587.95703125,17.58203125,90.8671875,710.22265625,,,2802.9165000007197,2870.982400003413,5,,,,
+identifier,sift,cpu,51.10526084899902,2158.042999999452,0.002200000380980782,7.018799999059411,557.9362999997102,166.46969999965222,2904.0141999976186,2955.1194608466176,158.24314999917988,588.19921875,1121.625,1152.125,1774.01953125,,,2847.9093000005378,2975.5664999993314,5,,,,
+identifier,dinov3_cpu,cpu,54.85677719116211,2144.7313000007853,0.0022999993234407157,7.144499999412801,3559.987299999193,39.63990000011108,5757.764699999825,5812.621477190987,35.65170000001672,587.68359375,275.48046875,293.0078125,884.68359375,,,5747.556999998778,5797.181399999317,5,,,,
+identifier,dinov3,cuda,56.57196044921875,2156.265199999325,85.94879999873228,7.781300000715419,3602.566099998512,196.14419999925303,6043.332100001862,6103.649616328767,11.35124999927939,587.86328125,193.84375,591.27734375,1299.3046875,83.259765625,93.66357421875,6010.88169999457,6070.234199996776,5,dinov3_cpu,285.5674000020372,24.300450000737328,12.0
+identifier,radio_cpu,cpu,56.005001068115234,2141.2377000015113,0.002200000380980782,7.060500000079628,3986.1950000013167,240.21139999968,6390.544699997918,6447.322177262322,259.2876500002603,587.609375,659.53125,700.07421875,1595.63671875,,,6377.756200001386,6415.807200000927,5,,,,
+identifier,radio,cuda,52.18863487243652,2139.6595999995043,87.93569999943429,7.796100000632578,4064.4840999993903,157.27259999948728,6455.520899999101,6507.7095348715375,12.726999999358668,587.75,548.35546875,884.9921875,1713.94921875,374.73193359375,396.39794921875,6425.29789999935,6637.186300002213,5,radio_cpu,64.97620000118332,246.56065000090166,1.0
 ```
 
 ### `scripts/01_ingest_catalog.py`
