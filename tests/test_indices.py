@@ -1,4 +1,4 @@
-"""Precomputed Stage 2 artifacts (scripts/02_build_indices.py) must stay aligned 1-to-1 with the
+"""Precomputed Stage 2 artifacts (scripts/02a_build_indices.py) must stay aligned 1-to-1 with the
 SQLite catalog's card ids, and every identifier must fail cleanly when one is missing or stale.
 
 Part 1 checks the real files in data/indices/ (each test skips if its file isn't built yet).
@@ -34,7 +34,7 @@ def real_index(key: str) -> Path:
     """Path of a real built artifact, skipping the test if it hasn't been built."""
     path = INDICES_DIR / cfg.paths["indices"][key]
     if not path.exists():
-        pytest.skip(f"{path.name} not built (run scripts/02_build_indices.py)")
+        pytest.skip(f"{path.name} not built (run scripts/02a_build_indices.py)")
     return path
 
 
@@ -45,7 +45,7 @@ def db() -> CardDatabase:
 
 @pytest.fixture(scope="module")
 def db_ids(db: CardDatabase) -> np.ndarray:
-    """Every SQLite primary key, ascending (the order 02_build_indices.py walks the catalog)."""
+    """Every SQLite primary key, ascending (the order 02a_build_indices.py walks the catalog)."""
     return np.array([r.id for r in db.all_records()], dtype=np.int64)
 
 
@@ -78,7 +78,7 @@ def test_feature_index_aligned_with_sqlite(feature_pkl, db_ids: np.ndarray):
     assert tuple(data["target_size"]) == TARGET_SIZE
 
     ids = np.array(list(data["cards"]), dtype=np.int64)
-    # 02_build_indices.py only drops a card that yields no keypoints at all, which no Lorcana
+    # 02a_build_indices.py only drops a card that yields no keypoints at all, which no Lorcana
     # scan does, so every catalog card must be present exactly once, in primary-key order
     np.testing.assert_array_equal(ids, db_ids)
 
@@ -210,7 +210,7 @@ def fake_features(algorithm: str, ids: list[int], n_desc: int = 40) -> dict:
 
 def write_features(mock_paths: dict, algorithm: str, cards: dict, *, row_ids=None,
                    max_keypoints: int = MAX_KEYPOINTS) -> None:
-    """Writes the .pkl and its global index + .ids.npy as 02_build_indices.py does."""
+    """Writes the .pkl and its global index + .ids.npy as 02a_build_indices.py does."""
     with open(mock_index(mock_paths, algorithm), "wb") as f:
         pickle.dump({"detector": algorithm.upper(), "max_keypoints": max_keypoints,
                      "target_size": TARGET_SIZE, "cards": cards}, f)
@@ -301,7 +301,7 @@ def foundation(db, mock_paths, model: str) -> FoundationIdentifier:
 
 def write_foundation(mock_paths: dict, model: str, ids: list[int], dim: int, *,
                      n_rows: int | None = None, meta_override: dict | None = None) -> None:
-    """Writes .faiss + .ids.npy + .meta.json as 02_build_indices.py does."""
+    """Writes .faiss + .ids.npy + .meta.json as 02a_build_indices.py does."""
     rng = np.random.default_rng(0)
     path = mock_index(mock_paths, model)
     faiss.write_index(build_embedding_index(rng.standard_normal((n_rows or len(ids), dim))), str(path))

@@ -6,15 +6,18 @@ from __future__ import annotations
 # links faiss's OpenMP runtime to torch's, which must happen before faiss loads.
 import src  # noqa: F401  (keep above every other project / third-party import)
 
+import json  # noqa: E402
 import sqlite3  # noqa: E402
 from pathlib import Path  # noqa: E402
+from typing import Callable, List, Tuple  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
+from src.identification.base import IdentificationResult  # noqa: E402
 from src.utils.config import load_project_config  # noqa: E402
-from src.utils.db import CardDatabase  # noqa: E402
+from src.utils.db import CardDatabase, CardRecord  # noqa: E402
 
 CFG = load_project_config()
 RECT = CFG.camera["rectification"]
@@ -157,3 +160,65 @@ def temp_db(mock_paths: dict, tmp_path: Path) -> CardDatabase:
 
     # CardDatabase reads everything into memory and closes its connection, so no teardown
     return CardDatabase(db_path, project_root=tmp_path)
+
+
+# ==============================================================================
+# The real catalog and reference scans (identifier tests; skipped where not built)
+# ==============================================================================
+
+N_REFERENCE_SAMPLES = 12  # reference scans the identifier tests query, spread over the catalog
+
+
+@pytest.fixture(scope="session")
+def real_db() -> CardDatabase:
+    """The real catalog (data/lorcana_cards.db); skips if scripts/01 hasn't built it."""
+    path = CFG.path("database", "sqlite_path")
+    if not path.is_file():
+        pytest.skip(f"{path.name} not built (run scripts/01_ingest_catalog.py)")
+    return CardDatabase(path, project_root=CFG.root_dir)
+
+
+@pytest.fixture(scope="session")
+def reference_samples(real_db: CardDatabase) -> List[Tuple[CardRecord, np.ndarray]]:
+    """N_REFERENCE_SAMPLES non-location reference scans, evenly spaced through the catalog, each
+    resized to the rectified size exactly as scripts/02a_build_indices.py does before indexing.
+
+    Locations are left out: they are scanned sideways, unlike every other card.
+    """
+    catalog = CFG.path("database", "raw_catalog_json")
+    locations = set()
+    if catalog.is_file():
+        with catalog.open(encoding="utf-8") as f:
+            locations = {c["id"] for c in json.load(f)["cards"] if c.get("type") == "Location"}
+    records = [r for r in real_db.all_records() if r.id not in locations]
+    step = max(1, len(records) // N_REFERENCE_SAMPLES)
+    samples = []
+    for record in records[::step][:N_REFERENCE_SAMPLES]:
+        image = cv2.imread(str(real_db.resolve_image_path(record)), cv2.IMREAD_COLOR)
+        if image is None:
+            pytest.skip(f"Reference image missing: {record.image_path} (run scripts/01_ingest_catalog.py)")
+        samples.append((record, cv2.resize(image, (CARD_W, CARD_H), interpolation=cv2.INTER_AREA)))
+    return samples
+
+
+def _check_result(result: IdentificationResult, db: CardDatabase, top_k: int) -> None:
+    """The contract every identifier's output must meet (src/identification/base.py)."""
+    assert isinstance(result, IdentificationResult)
+    ids, scores = result.predicted_ids, result.scores
+    assert len(ids) <= top_k
+    assert all(type(i) is int for i in ids), f"ids must be plain ints: {ids}"
+    assert len(set(ids)) == len(ids), f"duplicate ids: {ids}"
+    assert all(db.get_by_id(i) is not None for i in ids), f"ids not in the catalog: {ids}"
+    assert len(scores) == len(ids)
+    assert all(type(s) is float and np.isfinite(s) for s in scores), f"scores must be finite floats: {scores}"
+    assert all(a >= b for a, b in zip(scores, scores[1:])), f"scores not ranked best first: {scores}"
+    confident = result.metadata.get("confident")
+    assert type(confident) is bool, f"metadata['confident'] must be a bool, got {confident!r}"
+    if not ids:
+        assert confident is False, "an empty result can't be confident"
+
+
+@pytest.fixture(scope="session")
+def check_result() -> Callable[[IdentificationResult, CardDatabase, int], None]:
+    """check_result(result, db, top_k): asserts the IdentificationResult contract."""
+    return _check_result

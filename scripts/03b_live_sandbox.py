@@ -1,13 +1,14 @@
 """Live (or still-image) debugger for the Stage 1 detectors and Stage 2 identifiers.
 
-    # Auto-detects usb_webcam_1080p on Windows / iphone_16 on macOS
-    python scripts/03b_live_sandbox.py --mode detector --detector classical
-    python scripts/03b_live_sandbox.py --mode identifier --identifier ocr
-    python scripts/03b_live_sandbox.py --mode full --detector classical --identifier ocr
+    # Auto-detects usb_webcam_1080p on Windows / iphone_16 on macOS.
+    # Defaults: --detector yolo_obb, and every live-usable identifier side by side
+    python scripts/03b_live_sandbox.py --mode full
+    python scripts/03b_live_sandbox.py --mode identifier
+    python scripts/03b_live_sandbox.py --mode detector
 
-    # Every live-usable identifier side by side: what each one reads and how long it takes
-    python scripts/03b_live_sandbox.py --mode identifier --identifier all
-    python scripts/03b_live_sandbox.py --mode full --identifier all
+    # One identifier / another detector
+    python scripts/03b_live_sandbox.py --mode identifier --identifier ocr
+    python scripts/03b_live_sandbox.py --mode full --detector classical --identifier dinov3
 
     # Run on photos instead of a camera (a file or a folder of them)
     python scripts/03b_live_sandbox.py --mode full --image tests/images
@@ -17,7 +18,7 @@ Modes:
     identifier  identifies the card held inside the on-screen guide (or a whole card image)
     full        detects every card, then identifies each rectified crop
 
-With --identifier all, the identifiers take turns on the newest crop(s) in one background
+Without --identifier, the identifiers take turns on the newest crop(s) in one background
 process, so each one's latency is measured without the others competing for the CPU / GPU.
 The *_exhaustive identifiers are left out: one pass takes 40 s to 2 min.
 
@@ -45,17 +46,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.identification.base import BaseIdentifier, IdentificationResult
 from src.detection.base import BaseDetector, DetectedCard
+# Shared with the benchmark, so the sandbox and 04 build every module the same way
+from src.evaluation.harness import DETECTORS, IDENTIFIERS, build_detector, build_identifier
 from src.utils.config import ProjectConfig, load_project_config
 from src.utils.db import CardDatabase
 
-DETECTORS = ["classical", "yolo_obb"]
-IDENTIFIERS = ["ocr", "phash", "sift", "orb", "sift_exhaustive", "orb_exhaustive",
-               "dinov3", "radio", "dinov3_cpu", "radio_cpu"]
-# --identifier all: every identifier fast enough to run live (exhaustive passes take minutes)
+# Default (no --identifier): every identifier fast enough to run live (exhaustive passes take minutes)
 ALL_IDENTIFIERS = [n for n in IDENTIFIERS if not n.endswith("_exhaustive")]
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
 
-DETECT_WIDTH = 960  # classical detector searches a copy this wide; cards are still cut at full res
 DISPLAY_WIDTH = 960  # width of the main window
 THUMB_W, THUMB_H = 120, 168  # rectified-crop thumbnails in detector mode
 # Min seconds between identification passes on a live camera. Passes run in the background
@@ -66,7 +65,7 @@ IDENTIFY_THREADS = max(1, (os.cpu_count() or 2) // 2)
 MATCH_RADIUS = 150  # px a card may move between passes and keep its label (full resolution)
 GREEN, YELLOW, ORANGE, WHITE = (80, 220, 80), (0, 255, 255), (0, 160, 255), (255, 255, 255)
 GRAY = (150, 150, 150)
-# --identifier all table: x of the name and ms columns, then the label column(s)
+# Every-identifier table: x of the name and ms columns, then the label column(s)
 TABLE_COLS = (10, 150, 230)
 CARD_COL_W = 250  # full mode: width of each card's label column
 ROW_H = 24
@@ -92,43 +91,6 @@ def open_camera(
     return cap
 
 
-def build_detector(name: str, cfg: ProjectConfig) -> BaseDetector:
-    """Lazy-load the requested Stage 1 detector."""
-    if name == "classical":
-        from src.detection.classical import ClassicalDetector
-        return ClassicalDetector(cfg.camera, cfg.benchmark, detect_width=DETECT_WIDTH)
-    if name == "yolo_obb":
-        from src.detection.yolo_obb import YOLOOBBDetector
-        return YOLOOBBDetector(cfg.paths, cfg.camera, cfg.benchmark)
-    raise ValueError(f"Unknown detector: {name}")
-
-
-def build_identifier(
-    name: str, db: CardDatabase, cfg: ProjectConfig, threads: int = -1
-) -> BaseIdentifier:
-    """Lazy-load the requested Stage 2 identifier (threads caps OCR's CPU cores; -1 = all)."""
-    if name == "ocr":
-        from src.identification.ocr import OCRIdentifier
-        return OCRIdentifier(db, cfg.paths, cfg.camera, cfg.benchmark, threads=threads)
-    if name == "phash":
-        from src.identification.phash import PHashIdentifier
-        return PHashIdentifier(db, cfg.paths, cfg.benchmark)
-    if name in ("sift", "orb", "sift_exhaustive", "orb_exhaustive"):
-        # <algorithm>_exhaustive matches every card instead of using the FAISS shortlist
-        from src.identification.features import FeatureIdentifier
-        algorithm, _, exhaustive = name.partition("_")
-        return FeatureIdentifier(db, cfg.paths, cfg.benchmark, algorithm=algorithm,
-                                 search="exhaustive" if exhaustive else "shortlist")
-    if name in ("dinov3", "radio", "dinov3_cpu", "radio_cpu"):
-        # <model> runs on benchmark.yaml's device (auto: CUDA / Apple GPU / CPU);
-        # <model>_cpu forces the CPU, to compare against the GPU side by side
-        from src.identification.foundation import FoundationIdentifier
-        model, _, cpu = name.partition("_")
-        return FoundationIdentifier(db, cfg.paths, cfg.benchmark, model_name=model,
-                                    device="cpu" if cpu else None)
-    raise ValueError(f"Unknown identifier: {name}")
-
-
 def build_or_exit(kind: str, name: str, builder, *args):
     """Build a module, turning an unwritten one into a clear message instead of a traceback."""
     try:
@@ -137,8 +99,9 @@ def build_or_exit(kind: str, name: str, builder, *args):
         sys.exit(f"The '{name}' {kind} isn't implemented yet ({exc}).")
 
 
-def selected_identifiers(name: str) -> List[str]:
-    return list(ALL_IDENTIFIERS) if name == "all" else [name]
+def selected_identifiers(name: Optional[str]) -> List[str]:
+    """The one identifier asked for, or by default every live-usable one."""
+    return [name] if name else list(ALL_IDENTIFIERS)
 
 
 def build_identifiers(
@@ -369,7 +332,7 @@ class Debugger:
         self.target_size = (int(rect["target_width"]), int(rect["target_height"]))
         self.aspect = float(rect["card_aspect_ratio"])
         self.names = selected_identifiers(args.identifier)
-        self.compare = len(self.names) > 1  # --identifier all
+        self.compare = len(self.names) > 1  # every identifier (the default)
 
         self.detector = self.background = self.db = None
         self.identifiers: Dict[str, BaseIdentifier] = {}
@@ -486,7 +449,7 @@ class Debugger:
         return [side] if view is None else [view, side]
 
     def _compare_panel(self, height: int) -> np.ndarray:
-        """--identifier all, one card: each identifier's Top-1 and latency, plus the consensus."""
+        """Every identifier, one card: each identifier's Top-1 and latency, plus the consensus."""
         rows = [[("identifier", GRAY), ("ms", GRAY), ("top-1 (score)", GRAY)]]
         ocr_text = None
         for name in self.names:
@@ -541,7 +504,7 @@ class Debugger:
         return [view]
 
     def _full_table(self, centers: List[Tuple[float, float]]) -> np.ndarray:
-        """--identifier all, every card: one row per identifier, one column per card."""
+        """Every identifier, every card: one row per identifier, one column per card."""
         cols = list(TABLE_COLS[:2]) + [TABLE_COLS[2] + i * CARD_COL_W
                                        for i in range(max(1, len(centers)))]
         header = [("identifier", GRAY), ("ms/pass", GRAY)]
@@ -680,9 +643,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Debug the detectors and identifiers on a live camera or still images.")
     parser.add_argument("--mode", choices=["detector", "identifier", "full"], required=True)
-    parser.add_argument("--detector", choices=DETECTORS, default="classical")
-    parser.add_argument("--identifier", choices=IDENTIFIERS + ["all"], default="ocr",
-                        help="'all' compares every identifier except the *_exhaustive ones")
+    parser.add_argument("--detector", choices=DETECTORS, default="yolo_obb",
+                        help="default: yolo_obb")
+    parser.add_argument("--identifier", choices=IDENTIFIERS, default=None,
+                        help="run only this identifier (default: every identifier side by side, "
+                             "except the *_exhaustive ones)")
     parser.add_argument("--device", help="camera.yaml device profile (default: auto by OS)")
     parser.add_argument("--camera", type=int, help="override the profile's camera index")
     parser.add_argument("--image", type=Path, help="image file or folder to use instead of a camera")

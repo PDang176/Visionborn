@@ -10,11 +10,11 @@ Visionborn/
 │   ├── generate.yaml         # Synthetic dataset sizes, seeds & scene composition (02b scenes, 03c crops)
 │   └── train.yaml            # 02c YOLO-OBB training: epochs, patience, batch, workers & augmentation
 │
-├── data/                     # Datasets & lookup artifacts (git-ignored except allCards.json)
+├── data/                     # Datasets & lookup artifacts (git-ignored except allCards.json & backgrounds/)
 │   ├── allCards.json         # Raw LorcanaJSON card catalog (source for DB, tracked)
 │   ├── images/               # Reference card scans, one folder per set (set1/, promo1/, ...)
 │   ├── lorcana_cards.db      # SQLite 3 `cards` table (id, simple_name, image_path)
-│   ├── indices/              # Precomputed lookup indices (scripts/02_build_indices.py)
+│   ├── indices/              # Precomputed lookup indices (scripts/02a_build_indices.py)
 │   │   ├── phash_table.npz   # Card ids + 64-bit pHash bits + hash_size
 │   │   ├── sift.pkl          # Per-card SIFT keypoints & descriptors (RANSAC verification)
 │   │   ├── sift.faiss        # Global IVF index of all SIFT descriptors (shortlist voting)
@@ -36,7 +36,7 @@ Visionborn/
 │       ├── usb_webcam_1080p/ # Recordings + ground-truth JSONs
 │       └── iphone_16/        # Recordings + ground-truth JSONs
 │
-├── models/                   # Local model weights (git-ignored except the .onnx files)
+├── models/                   # Local model weights (git-ignored except the .onnx & .pt files)
 │   ├── best.pt               # Lorcana YOLO26 OBB detector from 02c (paths.yaml yolo_obb_weights)
 │   ├── det.onnx              # RapidOCR text detection model
 │   ├── cls.onnx              # RapidOCR text angle classification model
@@ -46,14 +46,14 @@ Visionborn/
 │
 ├── scripts/                  # CLI entry points (run in order)
 │   ├── 01_ingest_catalog.py  # Parse allCards.json -> SQLite DB & download images/
-│   ├── 02_build_indices.py   # Precompute pHash, SIFT, ORB, DINOv3 & RADIO indices
+│   ├── 02a_build_indices.py   # Precompute pHash, SIFT, ORB, DINOv3 & RADIO indices
 │   ├── 02b_generate_detector_scenes.py # Synthetic Lorcana scenes -> YOLO-OBB train/val dataset
 │   ├── 02c_train_yolo_obb.py # Train YOLO26 OBB on that dataset -> models/best.pt
-│   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips (commented out, pending rework)
+│   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips + ground truth (empty, to be rewritten)
 │   ├── 03b_live_sandbox.py   # Live camera / still-image debugger for detectors & identifiers
 │   ├── 03c_generate_corrupted_cards.py  # Corrupted card crops for identifier-only tests
-│   ├── 04_run_benchmark.py   # Execute 2x4 pipeline permutations
-│   └── 05_generate_plots.py  # Export accuracy/latency & sweep charts
+│   ├── 04_run_benchmark.py   # Benchmark identifiers (+ sweeps) and detector x identifier pipelines: startup, latency, accuracy
+│   └── 05_generate_plots.py  # Accuracy/latency, sweep & start-up charts from a benchmark run
 │
 ├── src/                      # Core modular Python package
 │   ├── __init__.py
@@ -62,13 +62,14 @@ Visionborn/
 │   │   ├── config.py         # Loads configs/*.yaml & resolves paths.yaml entries
 │   │   ├── device.py         # Auto-select CUDA vs. MPS/CPU
 │   │   ├── db.py             # Read-only, in-memory SQLite catalog (id / name -> CardRecord)
-│   │   ├── timer.py          # Stage-wise latency profiler (ms)
-│   │   └── corruptions.py    # Glare, blur, tilt & occlusion sweeps
+│   │   ├── timer.py          # StageTimer: per-stage latency (ms) with GPU sync, median / p95 / fps
+│   │   └── corruptions.py    # Corruptor: seeded camera damage for 02b / 03c & benchmark sweeps
 │   │
 │   ├── detection/            # Stage 1: Detection & rectification
 │   │   ├── __init__.py
-│   │   ├── base.py           # BaseDetector interface returning rectified DetectedCards
+│   │   ├── base.py           # BaseDetector interface + shared corner ordering & perspective warp
 │   │   ├── classical.py      # CLAHE -> Canny -> Contour filter -> Perspective warp
+│   │   ├── occlusion.py      # Mask the top card out of the crop of a card it overlaps
 │   │   └── yolo_obb.py       # YOLO-OBB inference + angle unskewing
 │   │
 │   ├── identification/       # Stage 2: Extraction & retrieval
@@ -81,19 +82,24 @@ Visionborn/
 │   │
 │   └── evaluation/           # Benchmark harness & metrics
 │       ├── __init__.py
-│       ├── harness.py        # Feeds identical frames to pipelines
-│       └── metrics.py        # Top-1/5 accuracy, FPS & VRAM logging
+│       ├── harness.py        # Loads 03c crops / 02b scenes, runs pipelines, logs raw rows; module builders
+│       └── metrics.py        # Top-1/5 (id & name), confidence calibration, detector IoU / precision / recall, latency & GPU memory
 │
 ├── tests/                    # Pytest unit tests (Section 6.3.4)
 │   ├── images/               # Sample tabletop photos (test_1-3.jpg)
 │   ├── conftest.py           # Imports src first so the MPS fallback is set before torch loads
 │   ├── test_db.py            # Verify CardDatabase loading, lookups & read-only access
 │   ├── test_device.py        # Verify CUDA -> MPS -> CPU selection, sync, cache clearing & hardware info
-│   ├── test_homography.py    # Verify 4-point perspective unskewing (commented out, pending rework)
+│   ├── test_homography.py    # Verify corner ordering & 4-point perspective unskewing
 │   ├── test_ocr_crops.py     # Verify title crop alignment per set & OCR accuracy
 │   ├── test_indices.py       # Verify Stage 2 indices align 1-to-1 with SQLite ids & fail cleanly when missing
 │   ├── test_corruptions.py   # Verify synthetic degradation transforms
-│   └── test_synthetic.py     # Verify 02b's synthetic scenes & their OBB labels
+│   ├── test_synthetic.py     # Verify 02b's synthetic scenes & their OBB labels
+│   ├── test_yolo_detector.py # Score yolo_obb on 02b's held-out test scenes (precision, recall, IoU)
+│   ├── test_evaluation.py    # Verify StageTimer, metrics & harness rows with stand-in models
+│   ├── test_phash.py         # (empty)
+│   ├── test_features.py      # (empty)
+│   └── test_foundation.py    # (empty)
 │
 ├── results/                  # Logged outputs (git-ignored)
 │   ├── raw_logs/             # Per-frame latency & prediction CSVs
@@ -102,9 +108,10 @@ Visionborn/
 │   ├── detector_runs/        # YOLO-OBB training runs from 02c + cached pretrained checkpoint
 │   └── test_ocr_crops/       # name_crops.png montage saved by test_ocr_crops.py
 │
-├── .gitignore                # Excludes .venv, caches, *.db, data/ (but allCards.json),
-│                             # models/ (but *.onnx) & results/
+├── .gitignore                # Excludes .venv, caches, *.db, data/ (but allCards.json & backgrounds/),
+│                             # models/ (but *.onnx & *.pt) & results/
 ├── breakdown.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
+├── PLAN.md                   # What's left & next steps
 ├── folder_structure.md       # This file
 ├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev group,
 │                             # uv CUDA torch index (Windows) & pytest config

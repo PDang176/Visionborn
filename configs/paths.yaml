@@ -5,7 +5,7 @@ database:
   reference_images_dir: "data/images"
   indices_dir: "data/indices"
 
-# Precomputed lookup index filenames, inside database.indices_dir (scripts/02_build_indices.py)
+# Precomputed lookup index filenames, inside database.indices_dir (scripts/02a_build_indices.py)
 indices:
   phash: "phash_table.npz"
   sift: "sift.pkl"                 # per-card keypoints & descriptors (RANSAC verification)

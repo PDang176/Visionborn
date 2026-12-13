@@ -1,0 +1,245 @@
+"""Verify the benchmark plumbing: StageTimer, the metrics and the harness's row logging.
+
+Uses stand-in detectors / identifiers and a fake catalog, so it needs no data, models or GPU.
+
+    uv run pytest tests/test_evaluation.py
+"""
+from __future__ import annotations
+
+import src  # noqa: F401  (keep above every other project / third-party import)
+
+import json  # noqa: E402
+import time  # noqa: E402
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import pytest  # noqa: E402
+
+from src.detection.base import BaseDetector, DetectedCard  # noqa: E402
+from src.evaluation import harness as H  # noqa: E402
+from src.evaluation.metrics import (confidence_stats, detection_summary,  # noqa: E402
+                                    identification_summary, match_detections, name_rank,
+                                    polygon_iou, rank_of, topk_accuracy)
+from src.identification.base import BaseIdentifier, IdentificationResult  # noqa: E402
+from src.utils.db import CardRecord  # noqa: E402
+from src.utils.timer import StageTimer, latency_stats  # noqa: E402
+
+
+def square(x: float, y: float = 0, s: float = 10) -> np.ndarray:
+    return np.array([[x, y], [x + s, y], [x + s, y + s], [x, y + s]], np.float32)
+
+
+# ---- timer ----------------------------------------------------------------------
+
+def test_stage_timer_records_each_sample():
+    timer = StageTimer()
+    for _ in range(3):
+        with timer.stage("work") as t:
+            time.sleep(0.002)
+    assert len(timer.samples["work"]) == 3
+    assert t.ms == timer.last("work") >= 1.5
+    assert timer.summary()["work"]["count"] == 3
+
+
+def test_disabled_timer_records_nothing():
+    timer = StageTimer(enabled=False)
+    with timer.stage("work"):
+        pass
+    assert timer.samples == {}
+
+
+def test_timer_drops_cpu_devices_and_syncs_gpus(monkeypatch):
+    synced = []
+    monkeypatch.setattr("src.utils.timer.sync_device", synced.append)
+    timer = StageTimer(devices=["cpu", None, "cuda", "cuda"])
+    assert timer.devices == ["cuda"]
+    with timer.stage("x"):
+        pass
+    assert synced == ["cuda", "cuda"]  # once before, once after
+
+
+def test_latency_stats():
+    stats = latency_stats([10.0, 20.0, 30.0, float("nan")])
+    assert stats["count"] == 3 and stats["median_ms"] == 20.0 and stats["fps"] == 50.0
+    assert latency_stats([])["count"] == 0
+
+
+# ---- metrics --------------------------------------------------------------------
+
+def test_ranks():
+    assert rank_of([5, 7, 9], 7) == 1
+    assert rank_of([5, 7], 3) == -1 and rank_of([5], None) == -1
+    assert name_rank(["a", "b", "b"], "b") == 1 and name_rank(["a"], None) == -1
+
+
+def test_topk_and_confidence():
+    ranks = pd.Series([0, 1, 4, -1])
+    assert topk_accuracy(ranks, 1) == 0.25 and topk_accuracy(ranks, 5) == 0.75
+    stats = confidence_stats(pd.Series([True, True, False, False]),
+                             pd.Series([True, False, True, False]))
+    assert stats == {"coverage": 0.5, "conf_precision": 0.5, "conf_recall": 0.5}
+
+
+def test_polygon_matching():
+    assert polygon_iou(square(0), square(0)) == pytest.approx(1.0)
+    assert polygon_iou(square(0), square(5)) == pytest.approx(50 / 150)
+    pairs = match_detections([square(1), square(0), square(50)], [square(0)], 0.5)
+    assert pairs == [(1, 0, pytest.approx(1.0))]  # best match only; each label used once
+
+
+# ---- harness --------------------------------------------------------------------
+
+class FakeDB:
+    """Cards 1-3; 2 and 3 are printings of the same name."""
+
+    def __init__(self):
+        self.records = {1: CardRecord(1, "alpha", "data/images/s/1_a.jpg"),
+                        2: CardRecord(2, "beta", "data/images/s/2_b.jpg"),
+                        3: CardRecord(3, "beta", "data/images/s/3_c.jpg")}
+
+    def get_by_id(self, card_id):
+        return self.records.get(int(card_id))
+
+    def all_records(self):
+        return list(self.records.values())
+
+
+class ColorIdentifier(BaseIdentifier):
+    """Reads the card id from the crop's blue channel; confident unless it is 3."""
+
+    def identify(self, rectified_crop, top_k=5):
+        cid = int(rectified_crop[0, 0, 0])
+        if cid == 99:
+            raise RuntimeError("bad crop")
+        return IdentificationResult([cid, 1], [0.9, 0.1], {"confident": cid != 3})
+
+
+class FixedDetector(BaseDetector):
+    """Returns the given quads, each crop colored with the id in `ids`."""
+
+    def __init__(self, quads, ids):
+        self.quads, self.ids = quads, ids
+
+    def detect_and_rectify(self, frame):
+        return [DetectedCard(np.full((4, 4, 3), cid, np.uint8), q, 0.9)
+                for q, cid in zip(self.quads, self.ids)]
+
+
+@pytest.fixture
+def harness(monkeypatch):
+    monkeypatch.setattr(H, "get_hardware_info", lambda device=None: {"fake": True})
+    return H.Harness(FakeDB(), warmup=2)
+
+
+def test_run_identifier_rows(harness):
+    samples = [H.CropSample(str(cid), true, image=np.full((4, 4, 3), cid, np.uint8))
+               for cid, true in [(1, 1), (3, 2), (99, 1), (2, None)]]
+    result = harness.run_identifier("color", ColorIdentifier(), samples)
+    df = result.cards_df()
+    assert list(df["rank"]) == [0, -1, -1, -1]
+    assert list(df["name_rank"]) == [0, 0, -1, -1]  # 3 is a reprint of 2's name
+    assert df["error"].iloc[2].startswith("RuntimeError")
+    assert result.meta["samples"] == 4 and result.meta["devices"] == ["cpu"]
+    summary = identification_summary(df)
+    assert summary.loc[0, "n"] == 3 and summary.loc[0, "n_negatives"] == 1
+    assert summary.loc[0, "top1"] == pytest.approx(1 / 3)
+    assert summary.loc[0, "name_top1"] == pytest.approx(2 / 3)
+
+
+def test_run_pipeline_rows(harness, tmp_path):
+    frame = tmp_path / "scene.png"
+    import cv2
+    cv2.imwrite(str(frame), np.zeros((100, 100, 3), np.uint8))
+    scene = H.Scene("s0", frame, [H.SceneCard(square(0, s=20), 1), H.SceneCard(square(50, s=20), 2)])
+    # Finds card 1 (and calls it 1), a false card far away, misses card 2
+    detector = FixedDetector([square(0, s=20), square(0, 70, 20)], [1, 3])
+    result = harness.run_pipeline("fixed", detector, "color", ColorIdentifier(), [scene])
+    cards, frames = result.cards_df(), result.frames_df()
+    assert len(cards) == 3
+    labelled = cards[cards["true_id"].notna()].sort_values("gt_index")
+    assert list(labelled["rank"]) == [0, -1] and list(labelled["matched"]) == [True, False]
+    assert cards["true_id"].isna().sum() == 1
+    assert frames.loc[0, "n_gt"] == 2 and frames.loc[0, "n_det"] == 2 and frames.loc[0, "n_matched"] == 1
+    det = detection_summary(frames, cards)
+    assert det.loc[0, "precision"] == 0.5 and det.loc[0, "recall"] == 0.5
+
+    out = result.save(tmp_path / "logs")
+    assert (out / f"{result.name}.frames.csv").is_file()
+    assert json.loads((out / f"{result.name}.meta.json").read_text())["detector"] == "fixed"
+    assert pd.read_csv(out / f"{result.name}.cards.csv")["true_id"].dropna().tolist() == [1, 2]
+
+
+def test_sweep_keeps_labels_and_marks_level():
+    card = np.random.default_rng(0).integers(0, 255, (503, 360, 3), dtype=np.uint8)
+    samples = [H.CropSample("a", 1, image=card)]
+    (clean,) = H.sweep(samples, "blur", 0)
+    (blurred,) = H.sweep(samples, "blur", 15)
+    assert np.array_equal(clean.load(), card) and not np.array_equal(blurred.load(), card)
+    assert blurred.true_id == 1 and blurred.meta["corruption"] == "blur" and blurred.meta["level"] == 15
+
+
+def test_load_scenes_maps_scans_to_ids(tmp_path):
+    (tmp_path / "test" / "images").mkdir(parents=True)
+    (tmp_path / "test" / "images" / "test_00000.jpg").write_bytes(b"")
+    record = {"scene": "test_00000", "cards": [
+        {"scan": "C:/elsewhere/data/images/s/2_b.jpg", "quad": square(0).tolist()},
+        {"scan": "/x/unknown.jpg", "quad": square(5).tolist()}]}
+    (tmp_path / "test_scenes.jsonl").write_text(json.dumps(record) + "\n")
+    (scene,) = H.load_scenes(FakeDB(), "test", tmp_path)
+    assert [c.true_id for c in scene.cards] == [2, None]
+
+
+def test_startup_times_are_logged(harness):
+    samples = [H.CropSample(str(c), c, image=np.full((4, 4, 3), c, np.uint8)) for c in (1, 2)]
+    result = harness.run_identifier("color", ColorIdentifier(), samples, startup={"load_ms": 5.0})
+    startup = result.meta["startup"]
+    assert startup["load_ms"] == 5.0 and startup["first_call_ms"] >= 0
+    # Without warm-up, the first timed call is the cold one
+    cold = H.Harness(FakeDB(), warmup=0).run_identifier("color", ColorIdentifier(), samples)
+    assert cold.meta["startup"]["first_call_ms"] == cold.cards[0]["identify_ms"]
+
+
+def test_run_identifiers_loads_once_over_sources_and_skips(harness, monkeypatch):
+    builds = []
+
+    def fake_build(name, db, cfg=None, threads=-1):
+        builds.append(name)
+        return ColorIdentifier()
+
+    monkeypatch.setattr(H, "build_identifier", fake_build)
+    samples = [H.CropSample("a", 1, image=np.full((4, 4, 3), 1, np.uint8))]
+    sources = {"plain": samples, "blur": samples, "done": samples}
+    saved = []
+    results = harness.run_identifiers(["color", "skipped"], sources, on_result=saved.append,
+                                      skip=lambda name, src: name == "skipped" or src == "done")
+    assert builds == ["color"] and [r.meta["source"] for r in saved] == ["plain", "blur"]
+    assert results == saved
+    first, second = (r.meta["startup"] for r in results)
+    assert first["load_ms"] >= 0 and second == first  # the cold call is only measured once
+
+
+def test_run_pipelines_logs_detector_and_identifier_startup(harness, monkeypatch, tmp_path):
+    import cv2
+    frame = tmp_path / "scene.png"
+    cv2.imwrite(str(frame), np.zeros((100, 100, 3), np.uint8))
+    scene = H.Scene("s0", frame, [H.SceneCard(square(0, s=20), 1)])
+    monkeypatch.setattr(H, "build_detector", lambda name, cfg=None: FixedDetector([square(0, s=20)], [1]))
+    monkeypatch.setattr(H, "build_identifier", lambda name, db, cfg=None: ColorIdentifier())
+    results = harness.run_pipelines(["fixed"], [None, "color"], [scene],
+                                    skip=lambda d, i: False)
+    alone, paired = (r.meta["startup"] for r in results)
+    assert {"detector_load_ms", "detector_first_call_ms"} <= set(alone)
+    assert "identifier_load_ms" not in alone
+    assert paired["identifier_load_ms"] >= 0 and paired["identifier_first_call_ms"] >= 0
+    assert paired["detector_first_call_ms"] == alone["detector_first_call_ms"]
+
+
+def test_util_modules_refuse_to_run_standalone():
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    for mod in ("src.utils.config", "src.utils.corruptions", "src.utils.db", "src.utils.device",
+                "src.utils.timer", "src.evaluation.harness", "src.evaluation.metrics"):
+        out = subprocess.run([sys.executable, "-m", mod], cwd=root, capture_output=True, text=True)
+        assert out.returncode == 1 and "library module" in out.stderr, mod

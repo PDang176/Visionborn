@@ -1,7 +1,7 @@
 """Precompute the Stage 2 lookup indices (pHash, SIFT, ORB, foundation embeddings).
 
-    python scripts/02_build_indices.py                  # every index whose identifier exists
-    python scripts/02_build_indices.py --index phash    # just one
+    python scripts/02a_build_indices.py                  # every index whose identifier exists
+    python scripts/02a_build_indices.py --index phash    # just one
 
 Every reference scan is first resized to the rectified crop size from camera.yaml (360x503),
 so the indices describe exactly what the detector hands identifiers at query time. Files go

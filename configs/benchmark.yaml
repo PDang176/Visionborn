@@ -41,7 +41,7 @@ identifiers:
   # global embedding per card, ranked by cosine similarity against a FAISS index
   foundation:
     batch_size: 1                  # 1 for real-time single-frame latency profiling
-    build_batch_size: 16           # crops per forward pass when 02_build_indices.py embeds the catalog
+    build_batch_size: 16           # crops per forward pass when 02a_build_indices.py embeds the catalog
     # Per-model input size the rectified crop is resized to. Embedding size comes from each
     # model (DINOv3 ViT-S/16: 384-d CLS token; RADIOv2.5-B: concatenated teacher summaries)
     dinov3:

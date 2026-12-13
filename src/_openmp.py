@@ -1,7 +1,7 @@
 """macOS only: make faiss-cpu share torch's OpenMP runtime, so both can load in one process.
 
 The macOS pip wheels of faiss-cpu and torch each bundle their own copy of LLVM's libomp.dylib.
-With both loaded (scripts/02_build_indices.py, the foundation identifiers, the sandbox) the
+With both loaded (scripts/02a_build_indices.py, the foundation identifiers, the sandbox) the
 second copy aborts the process with "OMP: Error #15 ... libomp.dylib already initialized", and
 the suggested KMP_DUPLICATE_LIB_OK=TRUE workaround deadlocks the two runtimes instead.
 

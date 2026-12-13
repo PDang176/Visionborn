@@ -5,6 +5,10 @@ Windows, the Apple Silicon GPU (MPS) on a Mac, and the CPU anywhere else.
 """
 from __future__ import annotations
 
+if __name__ == "__main__":  # library module: import it, don't run it
+    raise SystemExit("src/utils/device.py is a library module and can't be run on its own. "
+                     "Import it (from src.utils.device import ...) or run a script in scripts/.")
+
 import contextlib
 import gc
 import os

@@ -28,6 +28,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
+from src.evaluation.metrics import MATCH_IOU, match_detections, polygon_iou  # noqa: E402
 from src.utils.config import load_project_config  # noqa: E402
 
 CFG = load_project_config()
@@ -37,35 +38,15 @@ TEST_DIR = CFG.resolve_path(os.environ.get("VISIONBORN_YOLO_TEST_DIR")
 RECT_W = int(CFG.camera["rectification"]["target_width"])
 RECT_H = int(CFG.camera["rectification"]["target_height"])
 
-MATCH_IOU = 0.5          # polygon IoU for a detection to count as finding a labelled card
 MIN_PRECISION = 0.97     # share of detections that are real cards
 MIN_RECALL = 0.95        # share of labelled cards found (incl. partly covered ones)
 MIN_MEAN_IOU = 0.88      # corner fit of found cards: the perspective warp depends on it
 MAX_EMPTY_SCENE_FP = 0.05  # card-free scenes with any detection
 
 
-def polygon_iou(a: np.ndarray, b: np.ndarray) -> float:
-    a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
-    inter, _ = cv2.intersectConvexConvex(a, b)
-    union = cv2.contourArea(a) + cv2.contourArea(b) - inter
-    return float(inter / union) if union > 0 else 0.0
-
-
 def match_ious(preds: List[np.ndarray], gts: List[np.ndarray], min_iou: float) -> List[float]:
     """Greedy one-to-one matching, highest IoU first; the IoU of each matched pair."""
-    if not preds or not gts:
-        return []
-    ious = np.array([[polygon_iou(p, g) for g in gts] for p in preds])
-    used_p, used_g, matched = set(), set(), []
-    for flat in np.argsort(-ious, axis=None):
-        i, j = np.unravel_index(flat, ious.shape)
-        if ious[i, j] < min_iou:
-            break
-        if i not in used_p and j not in used_g:
-            used_p.add(i)
-            used_g.add(j)
-            matched.append(float(ious[i, j]))
-    return matched
+    return [iou for _, _, iou in match_detections(preds, gts, min_iou)]
 
 
 def load_labels(path: Path, width: int, height: int) -> List[np.ndarray]:

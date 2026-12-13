@@ -1,6 +1,10 @@
 """Read-only, in-memory bridge between data/lorcana_cards.db and the rest of the pipeline."""
 from __future__ import annotations
 
+if __name__ == "__main__":  # library module: import it, don't run it
+    raise SystemExit("src/utils/db.py is a library module and can't be run on its own. "
+                     "Import it (from src.utils.db import ...) or run a script in scripts/.")
+
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
