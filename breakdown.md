@@ -63,7 +63,8 @@ At 30 fps, each frame has a **33 ms budget**. The detector, pHash and, on the GP
 
 | File | What it does |
 | --- | --- |
-| `__init__.py` | Sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before anything imports torch (§6.4) |
+| `__init__.py` | Sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before anything imports torch (§6.4), and calls `_openmp.ensure_single_libomp()` |
+| `_openmp.py` | macOS only: links faiss-cpu's bundled `libomp.dylib` to torch's, so both load in one process without the "OMP: Error #15" abort. Windows and Linux are untouched |
 | `detection/base.py` | `BaseDetector` interface and the `DetectedCard(rectified_crop, quad_points, confidence, metadata, visible_mask)` output; `order_corners` and `warp_card`, the corner ordering and perspective warp both detectors share |
 | `detection/classical.py` | `ClassicalDetector`: CLAHE + Canny + contour filtering + perspective warp (§5) |
 | `detection/yolo_obb.py` | `YOLOOBBDetector`: YOLO26 OBB on `models/best.pt`, then `warp_card` and occlusion masking (§5) |
@@ -393,11 +394,18 @@ Builds the files described in §3, one `--index` at a time or all of them. `dino
 
 **Output:** `DetectedCard(rectified_crop, quad_points, confidence, metadata={bbox, obb_xywhr, angle_deg, class_id, class_name})`.
 
-**Training:** `02b` renders synthetic tables from the reference scans, so labels are exact and nothing is annotated by hand. Labels are always the card's whole outline, even where it is covered, which the warp needs. `02c` fine-tunes Ultralytics' pretrained YOLO26n-OBB on 7,000 scenes for up to 30 epochs and picks `best.pt` on 1,500 val scenes.
+**Training:** `02b` renders synthetic tables from the reference scans, so labels are exact and nothing is annotated by hand. Labels are always the card's whole outline, even where it is covered, which the warp needs. `02c` fine-tunes Ultralytics' pretrained YOLO26n-OBB on 7,000 scenes for up to 30 epochs and picks `best.pt` on 1,500 val scenes. The idea of pasting reference scans onto backgrounds at known corners follows the detector recipe of [matteot11/open-card-collector](https://github.com/matteot11/open-card-collector) (MIT), adapted for Lorcana and YOLO26.
+
+**Real-camera accuracy:** the cheapest improvement is photos of your own table and playmats with no cards on them, added to `data/backgrounds/` (`paths.yaml` → `detector_training.backgrounds_dir`) before running `02b` again. Half of the scenes use a real photo as their background (the other half are synthetic), so the model sees the surfaces it will actually run on.
 
 **Scoring** (`tests/test_yolo_detector.py`, 1,500 held-out test scenes, polygon IoU ≥ 0.5): precision 0.9994, recall 0.930, mean IoU 0.938, no detections on any of the 77 card-free scenes. Recall is below the test's 0.95 bar, so that test fails; most misses are heavily covered cards.
 
 **Time:** ~50 ms median per 1024-px scene on the RTX 3060 Ti in a first 20-scene harness run (p95 ~100 ms), including occlusion masking. Not yet profiled or tuned.
+
+#### Limits
+
+- No face-down cards: the catalog has no card-back scan, so `02b` never draws one and the model won't detect face-down cards or decks.
+- Heavily covered cards are the main source of misses (see Scoring).
 
 ---
 
@@ -807,8 +815,12 @@ Use it to spot which identifiers disagree on real footage, and to see the GPU an
 
 - Closing the gap between crop accuracy and pipeline accuracy (§7.6): `orb` gets 94.5% Top-1 on the 03c crops but only 59.7% on the cards `yolo_obb` finds in scenes. Next step: look at the crops the detector produces (masking of overlapping cards, rectification, covered cards).
 - `*_exhaustive` baselines in the benchmark (`--identifiers all`); the full run used `live`.
+
+Optional, out of scope for now:
+
 - `yolo_obb` recall: 0.930 on the test scenes against the test's 0.95 bar. The misses are mostly heavily covered cards.
 - `03a_capture_video.py` (empty) and real captures with ground truth. `data/eval_captures/` is empty, so nothing has been measured on real footage yet.
 - Validation of each confidence threshold against negatives (non-cards, unknown cards) and corrupted crops. The harness logs `fp_confident` and the flag's precision and recall for this.
-- Batching every card in a frame into one `dinov3` / `radio` forward pass.
 - Running the test suite and the GPU timings on the Apple Silicon MacBook (MPS). The MPS path is covered by tests with faked backends, but not yet on real hardware.
+
+Dropped: batching every card in a frame into one `dinov3` / `radio` forward pass.

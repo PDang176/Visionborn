@@ -38,6 +38,9 @@ Visionborn/
 │
 ├── models/                   # Local model weights (git-ignored except the .onnx & .pt files)
 │   ├── best.pt               # Lorcana YOLO26 OBB detector from 02c (paths.yaml yolo_obb_weights)
+│   ├── best_continue.pt      # Other checkpoints of the same YOLO26n-OBB model (not loaded by default)
+│   ├── best_mac.pt
+│   ├── best_windows.pt
 │   ├── det.onnx              # RapidOCR text detection model
 │   ├── cls.onnx              # RapidOCR text angle classification model
 │   ├── rec.onnx              # RapidOCR text recognition model
@@ -47,16 +50,17 @@ Visionborn/
 ├── scripts/                  # CLI entry points (run in order)
 │   ├── 01_ingest_catalog.py  # Parse allCards.json -> SQLite DB & download images/
 │   ├── 02a_build_indices.py   # Precompute pHash, SIFT, ORB, DINOv3 & RADIO indices
-│   ├── 02b_generate_detector_scenes.py # Synthetic Lorcana scenes -> YOLO-OBB train/val dataset
+│   ├── 02b_generate_detector_scenes.py # Synthetic Lorcana scenes -> YOLO-OBB train/val/test dataset
 │   ├── 02c_train_yolo_obb.py # Train YOLO26 OBB on that dataset -> models/best.pt
-│   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips + ground truth (empty, to be rewritten)
+│   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips + ground truth (empty, optional)
 │   ├── 03b_live_sandbox.py   # Live camera / still-image debugger for detectors & identifiers
 │   ├── 03c_generate_corrupted_cards.py  # Corrupted card crops for identifier-only tests
 │   ├── 04_run_benchmark.py   # Benchmark identifiers (+ sweeps) and detector x identifier pipelines: startup, latency, accuracy
 │   └── 05_generate_plots.py  # Accuracy/latency, sweep & start-up charts from a benchmark run
 │
 ├── src/                      # Core modular Python package
-│   ├── __init__.py
+│   ├── __init__.py           # Sets the MPS fallback & fixes the macOS OpenMP clash before torch loads
+│   ├── _openmp.py            # macOS only: make faiss-cpu share torch's libomp
 │   ├── utils/
 │   │   ├── __init__.py
 │   │   ├── config.py         # Loads configs/*.yaml & resolves paths.yaml entries
@@ -97,14 +101,14 @@ Visionborn/
 │   ├── test_synthetic.py     # Verify 02b's synthetic scenes & their OBB labels
 │   ├── test_yolo_detector.py # Score yolo_obb on 02b's held-out test scenes (precision, recall, IoU)
 │   ├── test_evaluation.py    # Verify StageTimer, metrics & harness rows with stand-in models
-│   ├── test_phash.py         # (empty)
-│   ├── test_features.py      # (empty)
-│   └── test_foundation.py    # (empty)
+│   ├── test_phash.py         # pHash on the real index: 12 reference scans, scores, small & grayscale crops
+│   ├── test_features.py      # SIFT / ORB on the real indices: Top-1, inliers, small & blank crops, exhaustive vs. shortlist
+│   └── test_foundation.py    # DINOv3 / RADIO on the real weights: Top-1, cosine scores, batching, GPU vs. CPU
 │
 ├── results/                  # Logged outputs (git-ignored)
 │   ├── raw_logs/             # Per-frame latency & prediction CSVs
 │   ├── summary_tables/       # Aggregated matrices for Section 7.5
-│   ├── figures/              # Degradation & latency breakdown plots
+│   ├── figures/              # 05's charts, one folder per benchmark run
 │   ├── detector_runs/        # YOLO-OBB training runs from 02c + cached pretrained checkpoint
 │   └── test_ocr_crops/       # name_crops.png montage saved by test_ocr_crops.py
 │
