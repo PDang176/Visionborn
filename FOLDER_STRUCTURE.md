@@ -113,10 +113,8 @@ Visionborn/
 │   └── test_ocr_crops/       # name_crops.png montage saved by test_ocr_crops.py
 │
 ├── .gitignore                # Excludes .venv, caches, *.db, data/ (but allCards.json & backgrounds/),
-│                             # models/ (but *.onnx & *.pt) & results/
-├── breakdown.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
-├── PLAN.md                   # What's left & next steps
-├── folder_structure.md       # This file
+│                             # models/ (but *.onnx & *.pt), bulky results
+├── BREAKDOWN.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
 ├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev group,
 │                             # uv CUDA torch index (Windows) & pytest config
 ├── uv.lock                   # Exact versions for every platform (commit it; `uv sync` installs from it)

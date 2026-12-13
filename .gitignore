@@ -65,6 +65,9 @@ eggs/
 # Diagnostic logs
 *.log
 
+# Personal planning notes
+PLAN.md
+
 # Editor and personal tool settings
 .idea/
 .vscode/
