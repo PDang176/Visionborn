@@ -52,7 +52,9 @@ Output (paths.yaml evaluation.*, one folder per --run-name, default the start ti
                             difference, effect adjusted for the crop's other corruptions
         detectors.csv       detector alone: precision, recall, IoU, detect latency, startup
         pipelines.csv       detector + identifier: end-to-end and found-card accuracy, detect /
-                            identify / total ms per frame, end-to-end fps, startup, memory
+                            identify / total ms per frame, end-to-end fps, startup, memory,
+                            and accuracy by card height in the frame (benchmark.yaml
+                            evaluation.card_height_bands_px) and by crop orientation
         startup.csv         every model: load, cold first call, warm median, cold / warm ratio
         latency.csv         every run and stage: count, mean, median, p95, min, max, fps
         run.json            arguments, hardware, git commit
@@ -96,6 +98,7 @@ from src.evaluation.metrics import (  # noqa: E402
     identification_summary,
     mean_ci,
     ratio_ci,
+    size_orientation_summary,
 )
 from src.utils.config import get_config  # noqa: E402
 from src.utils.corruptions import sweep_levels  # noqa: E402
@@ -477,7 +480,9 @@ def exhaustive_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
             **dict(zip(("top1_diff_lo", "top1_diff_hi"),
                        mean_ci(ex_right.to_numpy(float) - sl_right.to_numpy(float)))),
             "shortlist_name_top1": s["name_top1"], "exhaustive_name_top1": e["name_top1"],
-            "same_top1": float((both["top1_id_ex"].astype(str) == both["top1_id_sl"].astype(str)).mean()),
+            # numeric: a blank id read back from CSV makes the column float (128.0 vs 128)
+            "same_top1": float((pd.to_numeric(both["top1_id_ex"], errors="coerce").astype(float)
+                                == pd.to_numeric(both["top1_id_sl"], errors="coerce").astype(float)).mean()),
             "only_exhaustive_right": int((ex_right & ~sl_right).sum()),
             "only_shortlist_right": int((sl_right & ~ex_right).sum()),
             "shortlist_median_ms": s["median_ms"], "exhaustive_median_ms": e["median_ms"],
@@ -549,8 +554,14 @@ def detector_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values("recall", ascending=False) if rows else pd.DataFrame()
 
 
+def card_height_edges() -> List[float]:
+    """benchmark.yaml evaluation.card_height_bands_px: the card-height band edges for pipelines.csv."""
+    return list(get_config().benchmark.get("evaluation", {}).get("card_height_bands_px", [150, 190, 300]))
+
+
 def pipeline_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
     rows = []
+    edges = card_height_edges()
     for r in runs:
         m, cards, frames = r["meta"], r["cards"], r["frames"]
         if m["kind"] != "pipeline" or m["identifier"] is None or frames.empty:
@@ -590,6 +601,9 @@ def pipeline_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
             "startup_ms": float(np.nansum(list(startup.values()))),
             "peak_gpu_mb": m.get("peak_gpu_memory_mb"),
             "device": _device(m),
+            # by card height in the frame and by crop orientation (runs logged before these
+            # columns existed leave them out)
+            **size_orientation_summary(cards, edges),
         })
     return (pd.DataFrame(rows).sort_values(["e2e_top1", "total_median_ms"], ascending=[False, True])
             if rows else pd.DataFrame())

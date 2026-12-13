@@ -5,7 +5,12 @@
 ```text
 Directory structure:
 └── pdang176-visionborn/
+    ├── .gitignore
+    ├── BREAKDOWN.md
+    ├── FOLDER_STRUCTURE.md
+    ├── PROMPT_BENCHMARK.md
     ├── pyproject.toml
+    ├── README.md
     ├── configs/
     │   ├── benchmark.yaml
     │   ├── camera.yaml
@@ -16,6 +21,7 @@ Directory structure:
     ├── results/
     │   └── summary_tables/
     │       └── 20261208_160447/
+    │           ├── corruptions.csv
     │           ├── detectors.csv
     │           ├── identifiers.csv
     │           ├── latency.csv
@@ -32,7 +38,8 @@ Directory structure:
     │   ├── 03a_capture_video.py
     │   ├── 03b_live_sandbox.py
     │   ├── 03c_generate_corrupted_cards.py
-    │   ├── 04_run_benchmark.py
+    │   ├── 04a_run_benchmark.py
+    │   ├── 04b_measure_startup.py
     │   └── 05_generate_plots.py
     ├── src/
     │   ├── __init__.py
@@ -63,6 +70,7 @@ Directory structure:
     │       └── timer.py
     └── tests/
         ├── conftest.py
+        ├── test_classical.py
         ├── test_corruptions.py
         ├── test_db.py
         ├── test_device.py
@@ -71,13 +79,1321 @@ Directory structure:
         ├── test_foundation.py
         ├── test_homography.py
         ├── test_indices.py
+        ├── test_occlusion.py
         ├── test_ocr_crops.py
+        ├── test_ocr_text.py
         ├── test_phash.py
         ├── test_synthetic.py
         └── test_yolo_detector.py
 ```
 
 ## Files
+
+### `.gitignore`
+
+```text
+# ==============================================================================
+# 1. PYTHON & ENVIRONMENT
+# ==============================================================================
+# Local Python virtual environments
+.venv/
+
+# Byte-compiled Python bytecode execution caches
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Python test, lint, and type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Python package installer distributions & shared libraries
+build/
+dist/
+eggs/
+*.egg-info/
+*.egg
+
+# Jupyter Notebook checkpoints (if used for modeling/testing)
+.ipynb_checkpoints
+
+# ==============================================================================
+# 2. SECURE CREDENTIALS & LOCAL DATA
+# ==============================================================================
+# Local runtime environment settings (never push ports or API tokens)
+.env
+.env.*
+!.env.example
+
+# SQLite databases, rebuilt locally by scripts/01_ingest_catalog.py
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# Datasets & lookup artifacts. data/allCards.json (the catalog source) stays tracked;
+# everything else in data/ is downloaded, generated or recorded locally.
+/data/*
+!/data/allCards.json
+!/data/photos
+!/data/backgrounds/
+
+# Model weights. The RapidOCR .onnx models stay tracked; trained weights do not.
+/models/*
+!/models/*.onnx
+!/models/*.pt
+
+# Benchmark outputs (scripts/04a_run_benchmark.py, scripts/05_generate_plots.py).
+# Figures, summary tables and OCR crops are tracked; bulky raw outputs are not.
+/results/detector_runs/
+/results/raw_logs/
+
+# ==============================================================================
+# 3. SYSTEM NOISE & DEV TOOL LOGS
+# ==============================================================================
+# Diagnostic logs
+*.log
+
+# Personal planning notes
+PLAN.md
+
+# Editor and personal tool settings
+.idea/
+.vscode/
+.claude/settings.local.json
+
+# Operating system desktop metadata trackers
+.DS_Store
+Desktop.ini
+```
+
+### `BREAKDOWN.md`
+
+````markdown
+<!-- markdownlint-configure-file { "MD024": { "siblings_only": true }, "MD033": { "allowed_elements": ["a"] } } -->
+
+# Visionborn pipeline breakdown
+
+This document covers how each card-recognition pipeline runs, which files it creates and uses, how its output is scored, and how the pipelines compare on speed and accuracy on this machine.
+
+**Measured on:** AMD Ryzen (Zen 3), 12 threads, NVIDIA RTX 3060 Ti (8 GB). Python 3.14, OpenCV 5.0, FAISS 1.16, torch `2.15.0+cu132` (CUDA 13.2). §2–§7.4 were measured by hand on 2026-11-17; the model sizes (§2.6) on 2026-12-08; the test counts (§2.7) on 2026-12-12; the full benchmark run (§7.5–7.6) on 2026-12-12/13 and the cold-startup run (§7.7) on 2026-12-13. Where a later section quotes a newer figure, the full run's is the one to trust.
+
+- `dinov3` and `radio` run on the **GPU** (CUDA, FP16). `dinov3_cpu` and `radio_cpu` are the same identifiers forced onto the CPU (FP32), for a side-by-side comparison (§6.4). All four were measured back to back in one session with nothing else running.
+- Everything else (`classical`, `phash`, `sift`, `orb`, `ocr`, FAISS search) is **CPU-only by design**: OpenCV is not a CUDA build, FAISS is `faiss-cpu`, and RapidOCR uses CPU onnxruntime. Only the PyTorch models can use a GPU.
+
+**Measured with:** 150 reference cards (every ~22nd non-location card). Each card was shrunk to a given height and then rectified back to 360×503, which simulates a card that many pixels tall in a 1080p frame. A synthetic 1080p table of 5 cards was also run through the detector. These images are clean: no glare, blur, sleeves or perspective tilt. Real webcam footage will score lower; measuring that is the job of `04a_run_benchmark.py` and its corruption sweeps (§7.5). Its latest full run (2026-12-12) is in §7.6, compared with the earlier smoke run; cold startup and RAM (`04b_measure_startup.py`) are in §7.7.
+
+## Contents
+
+- [1. Overview](#sec-1)
+- [2. Files: what exists and what it does](#sec-2)
+  - [2.1 Scripts (`scripts/`), run in order](#sec-2-1)
+  - [2.2 Library code (`src/`)](#sec-2-2)
+  - [2.3 Configs (`configs/`)](#sec-2-3)
+  - [2.4 Catalog data (not in git)](#sec-2-4)
+  - [2.5 Models (`models/`)](#sec-2-5)
+  - [2.6 Model sizes](#sec-2-6)
+  - [2.7 Tests (`tests/`)](#sec-2-7)
+- [3. Lookup indices (`data/indices/`)](#sec-3)
+  - [3.1 What an index is and why each identifier needs one](#sec-3-1)
+  - [3.2 `phash_table.npz`: perceptual-hash table](#sec-3-2)
+  - [3.3 `sift.pkl` / `orb.pkl`: per-card keypoints and descriptors](#sec-3-3)
+  - [3.4 `sift.faiss` / `orb.faiss` + `.ids.npy`: global descriptor index (shortlist)](#sec-3-4)
+  - [3.5 `dinov3.faiss` / `radio.faiss` + `.ids.npy` + `.meta.json`: embedding indices](#sec-3-5)
+  - [3.6 Alignment and staleness checks](#sec-3-6)
+- [4. Setup pipeline](#sec-4)
+  - [`01_ingest_catalog.py`: catalog → database + images](#sec-4-01-ingest-catalog)
+  - [`02a_build_indices.py`: reference images → lookup indices](#sec-4-02a-build-indices)
+  - [`02b_generate_detector_scenes.py` / `02c_train_yolo_obb.py`: scans → detector](#sec-4-02b-generate-detector-scenes)
+  - [`03c_generate_corrupted_cards.py`: scans → corrupted crops](#sec-4-03c-generate-corrupted-cards)
+- [5. Stage 1: detectors](#sec-5)
+  - [`classical`: contour detector (`src/detection/classical.py`)](#sec-5-classical)
+  - [`yolo_obb`: learned oriented-box detector (`src/detection/yolo_obb.py`)](#sec-5-yolo-obb)
+- [6. Stage 2: identifiers, and how each is scored](#sec-6)
+  - [6.1 `ocr`: read the name (`src/identification/ocr.py`)](#sec-6-1)
+  - [6.2 `phash`: whole-card perceptual hash (`src/identification/phash.py`)](#sec-6-2)
+  - [6.3 `sift` / `orb`: local keypoints + geometric verification (`src/identification/features.py`)](#sec-6-3)
+  - [6.4 `dinov3` / `radio`: foundation-model embeddings (`src/identification/foundation.py`)](#sec-6-4)
+- [7. Comparison](#sec-7)
+  - [7.1 How the comparison is scored](#sec-7-1)
+  - [7.2 Accuracy](#sec-7-2)
+  - [7.3 Latency and cost](#sec-7-3)
+  - [7.4 Summary of trade-offs](#sec-7-4)
+  - [7.5 Benchmark (`04a_run_benchmark.py` on `src/evaluation/`)](#sec-7-5)
+  - [7.6 Results: full run vs. smoke run](#sec-7-6)
+  - [7.7 Cold startup and RAM (`04b_measure_startup.py`)](#sec-7-7)
+- [8. Live use (`03b_live_sandbox.py`)](#sec-8)
+  - [8.1 Comparing identifiers live (the default)](#sec-8-1)
+- [9. Not done yet](#sec-9)
+
+---
+
+<a id="sec-1"></a>
+
+## 1. Overview
+
+```text
+camera frame (1920x1080)
+  -> Stage 1: detector        finds each card, warps it upright to 360x503     (src/detection/)
+  -> Stage 2: identifier      rectified crop -> ranked catalog card ids          (src/identification/)
+  -> CardDatabase             id -> simple_name, image_path                      (src/utils/db.py)
+```
+
+Every detector returns `DetectedCard`s (`src/detection/base.py`) and every identifier returns an `IdentificationResult` (`src/identification/base.py`), so any detector can be paired with any identifier. A full pipeline is therefore **detector + identifier**, for example `classical + orb`.
+
+| Stage | Option | Status | Time per card (median) |
+| --- | --- | --- | --- |
+| Detector | `classical` | Done | ~8 ms per frame (14 ms on the 1,024-px benchmark scenes) |
+| Detector | `yolo_obb` (GPU) | Done | ~55 ms per frame (full benchmark run, not tuned) |
+| Identifier | `phash` | Done | ~1 ms |
+| Identifier | `dinov3` (GPU) | Done | ~12 ms |
+| Identifier | `radio` (GPU) | Done | ~12 ms |
+| Identifier | `orb` | Done | ~30 ms |
+| Identifier | `dinov3_cpu` | Done (baseline) | ~40 ms |
+| Identifier | `sift` | Done | ~80–105 ms |
+| Identifier | `ocr` | Done | ~110 ms |
+| Identifier | `radio_cpu` | Done (baseline) | ~380 ms |
+| Identifier | `orb_exhaustive` | Done (baseline) | ~8 s |
+| Identifier | `sift_exhaustive` | Done (baseline) | ~14–20 s |
+
+At 30 fps, each frame has a **33 ms budget**. The detector, pHash and, on the GPU, about two DINOv3 or RADIO cards fit within it. Anything more is too slow to run every frame, so `03b_live_sandbox.py` identifies in a background process and reuses the latest labels between passes (§8).
+
+---
+
+<a id="sec-2"></a>
+
+## 2. Files: what exists and what it does
+
+<a id="sec-2-1"></a>
+
+### 2.1 Scripts (`scripts/`), run in order
+
+| File | What it does | Creates |
+| --- | --- | --- |
+| `01_ingest_catalog.py` | Reads the card catalog JSON, downloads every card image and writes the SQLite catalog | `data/lorcana_cards.db`, `data/images/<set>/*.jpg` |
+| `02a_build_indices.py` | Turns every reference image into the lookup index each identifier searches (`--index phash/sift/orb/dinov3/radio/all`). Prints which device each model embeds on and frees GPU memory between DINOv3 and RADIO | everything in `data/indices/` (§3) |
+| `02b_generate_detector_scenes.py` | Synthetic tabletop scenes with exact oriented-box labels: reference scans on photo or synthetic tables, game-like layouts, sleeves, glare, hands / dice over cards, camera tilt and the corruptions in `corruption.yaml` (§5) | `data/generated_images/yolo_obb_dataset/` (train / val / test, `*_scenes.jsonl`) |
+| `02c_train_yolo_obb.py` | Fine-tunes YOLO26n-OBB on those scenes (`train.yaml`) and copies the best weights to `models/best.pt` | `models/best.pt`, `results/detector_runs/` |
+| `03a_capture_video.py` | Records evaluation footage with ground truth. **Empty**, to be rewritten | planned: `data/eval_captures/` |
+| `03b_live_sandbox.py` | Live (webcam) or still-image debugger: `--mode detector / identifier / full`. Defaults to the `yolo_obb` detector and every live-usable identifier side by side (§8.1); `--detector` / `--identifier` pick one | nothing (on-screen only) |
+| `03c_generate_corrupted_cards.py` | Corrupted single-card crops (sleeve, misplaced corners, blur, glare, covering…) for scoring identifiers without a detector | `data/generated_images/corrupted_cards/` (`<index>.jpg`, `labels.csv`) |
+| `04a_run_benchmark.py` | Benchmarks every identifier on the 03c crops (plain and at every corruption sweep level) and every detector + identifier pair on the 02b test scenes. Compares startup, detect, identify and end-to-end latency, accuracy and GPU memory. Saves each run as it finishes; `--resume` carries on after an interruption (§7.5) | `results/raw_logs/<run>/`, `results/summary_tables/<run>/` |
+| `04b_measure_startup.py` | Cold startup and RAM of every model, each loaded in its own fresh Python process with nothing paid ahead, repeated in shuffled order. Times interpreter, imports, GPU setup, catalog, model load and first call; records RAM (`psutil`) and GPU memory. Compares each GPU model with its `*_cpu` twin, including how many cards until the GPU pays off (§7.7) | `results/raw_logs/<run>/startup/`, `results/summary_tables/<run>/startup_cold*.csv` |
+| `05_generate_plots.py` | 14 charts from a benchmark run (`04a`) and the newest `04b` run: accuracy (Top-1 and Top-5), latency, sweeps, corruption effects, shortlist, pipelines, start-up and memory (§7.5) | `results/figures/<run>/` |
+
+<a id="sec-2-2"></a>
+
+### 2.2 Library code (`src/`)
+
+| File | What it does |
+| --- | --- |
+| `__init__.py` | Sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before anything imports torch (§6.4), and calls `_openmp.ensure_single_libomp()` |
+| `_openmp.py` | macOS only: links faiss-cpu's bundled `libomp.dylib` to torch's, so both load in one process without the "OMP: Error #15" abort. Windows and Linux are untouched |
+| `detection/base.py` | `BaseDetector` interface and the `DetectedCard(rectified_crop, quad_points, confidence, metadata, visible_mask)` output; `order_corners` and `warp_card`, the corner ordering and perspective warp both detectors share |
+| `detection/classical.py` | `ClassicalDetector`: CLAHE + Canny + contour filtering + perspective warp (§5) |
+| `detection/yolo_obb.py` | `YOLOOBBDetector`: YOLO26 OBB on `models/best.pt`, then `warp_card` and occlusion masking (§5) |
+| `detection/occlusion.py` | `mask_overlapping_cards`: works out which of two overlapping cards is on top and blacks the top card out of the lower card's crop (sets `visible_mask`). Both detectors call it when `benchmark.yaml detectors.mask_overlaps` is on |
+| `identification/base.py` | `BaseIdentifier` interface and the `IdentificationResult(predicted_ids, scores, metadata)` output; `top1_id` and `top1_score` helpers |
+| `identification/ocr.py` | `OCRIdentifier`: reads the name banner with RapidOCR and fuzzy-matches it against card names |
+| `identification/phash.py` | `PHashIdentifier`: 64-bit perceptual hash plus Hamming-distance search |
+| `identification/features.py` | `FeatureIdentifier(algorithm="sift"/"orb", search="shortlist"/"exhaustive")`: keypoints, FAISS shortlist, RANSAC verification. Also holds `create_detector` and `build_global_index`, which `02a_build_indices.py` reuses so queries and the index always match |
+| `identification/foundation.py` | `FoundationIdentifier(model_name="dinov3"/"radio", device=None/"cpu"/…)`: ViT embedding plus exact cosine search. Gets its device and FP16 setting from `utils/device.py`; `device=` overrides `benchmark.yaml` (the sandbox's `*_cpu` identifiers pass `"cpu"`). Also holds `build_embedding_index` and `meta_path`, which `02a_build_indices.py` reuses |
+| `utils/config.py` | Loads the three YAML configs; `ProjectConfig.path()` / `resolve_path()` resolve paths against the repo root |
+| `utils/db.py` | `CardDatabase`: loads the whole SQLite catalog into memory, read-only. Provides `get_by_id`, `get_by_name`, `all_records`, `resolve_image_path` |
+| `utils/device.py` | Where every PyTorch module runs (§6.4): `get_device` (CUDA → Apple MPS → CPU), `supports_fp16` / `autocast` (FP16 on CUDA only), `sync_device` (wait for the GPU before reading a timer), `clear_memory` (free GPU cache between models), `get_hardware_info` (host and GPU specs for logs, including CPU cores and total RAM via `psutil`), `mps_fallback_enabled` |
+| `utils/corruptions.py` | `Corruptor`: every camera / table corruption as its own seeded method, `random_degrade` for the synthetic datasets (`corruption.yaml`) and `apply_sweep` for the benchmark's sweep levels (`benchmark.yaml corruption_sweeps`) |
+| `utils/timer.py` | `StageTimer`: named-stage latency samples, syncing the given GPUs before and after each stage; `latency_stats` (median, p95, fps) |
+| `evaluation/metrics.py` | Top-k by id and by name, `confident`-flag calibration, Top-1 per 03c corruption (raw and adjusted for the crop's other corruptions), polygon IoU and detection matching, detector precision / recall, peak GPU memory (§7.5) |
+| `evaluation/harness.py` | Loads the 03c crops and 02b scenes, applies sweeps (lazily, on load), runs identifiers or detector + identifier pairs with warm-up and timing, measures each model's startup (`load_ms`, `first_call_ms`), and logs raw rows to `results/raw_logs/` (§7.5). Also holds `build_detector` / `build_identifier`, shared with `03b`, and `build_timed` |
+
+The `utils/` and `evaluation/` modules are libraries only. Running one directly (`python src/utils/timer.py` or `python -m src.utils.timer`) exits at once with an error that says to import it instead. `test_evaluation.py` checks this.
+
+<a id="sec-2-3"></a>
+
+### 2.3 Configs (`configs/`)
+
+| File | Holds |
+| --- | --- |
+| `paths.yaml` | Database, image, index and model paths, plus the index file names |
+| `benchmark.yaml` | Runtime device (`auto`) / FP16, detector settings and every identifier's thresholds (§6), plus corruption sweep levels |
+| `camera.yaml` | Rectified size (360×503, aspect 0.7159), OCR crop boxes and camera profiles (`usb_webcam_1080p`, `iphone_16`) |
+| `corruption.yaml` | Corruptions and their strengths shared by `02b` scenes and `03c` crops: covering, sleeves, glare, shadow, lighting, camera damage |
+| `generate.yaml` | Synthetic dataset sizes, seeds and scene composition for `02b` and `03c` |
+| `train.yaml` | `02c` training: epochs, patience, batch, workers, augmentation |
+
+<a id="sec-2-4"></a>
+
+### 2.4 Catalog data (not in git)
+
+| File | Made by | Size | Used by |
+| --- | --- | --- | --- |
+| `data/allCards.json` | downloaded by hand (tracked in git) | 9 MB | `01` (input) and tests (card types) |
+| `data/lorcana_cards.db` | `01` | 0.5 MB | everything: `cards(id, simple_name, image_path)` |
+| `data/images/<set>/<number>_<sha1>.jpg` | `01` | 948 MB | `02a`, `02b`, `03c`, tests |
+| `data/generated_images/yolo_obb_dataset/` | `02b` | 7,000 / 1,500 / 1,500 scenes | `02c` (train, val), `test_yolo_detector.py` and the harness (test) |
+| `data/generated_images/corrupted_cards/` | `03c` | 2,000 crops | the harness (identifier-only runs) |
+
+The lookup indices built from these are in §3.
+
+<a id="sec-2-5"></a>
+
+### 2.5 Models (`models/`)
+
+| Path | What | Used by |
+| --- | --- | --- |
+| `det.onnx`, `cls.onnx`, `rec.onnx` | RapidOCR text detection, angle classification and recognition (16 MB total) | `ocr` |
+| `dinov3/` | DINOv3 ViT-S/16 (86 MB), fine-tuned for MTG/Pokémon card retrieval with augmentations (blur, perspective, color). 224×224 input, 384-d CLS embedding | `dinov3` |
+| `radio/` | NVIDIA RADIOv2.5-B (393 MB) plus its own model code (`hf_model.py` etc.). General-purpose, not card-tuned | `radio` |
+| `best.pt` | Lorcana YOLO26n OBB weights from `scripts/02c_train_yolo_obb.py` (30 epochs on 7,000 scenes; tracked in git) | `yolo_obb` |
+
+`best_continue.pt`, `best_mac.pt` and `best_windows.pt` are other checkpoints of the same YOLO26n-OBB model (5.7 MB each). Nothing loads them by default.
+
+<a id="sec-2-6"></a>
+
+### 2.6 Model sizes
+
+**How these were measured** (2026-12-08, this machine, CUDA GPU): parameter counts and storage precision come straight from the weight files. Memory was measured with each model built in its own fresh process, after torch, faiss and transformers were imported and the CUDA context was created, so those shared costs are left out.
+
+- **RAM** is the process's resident memory after building the model and running one inference, minus the memory before.
+- **GPU resident** is what PyTorch holds once the model is loaded.
+- **GPU peak** is the most it allocated during one inference at batch size 1.
+- Units: file sizes are MB; memory is MiB, as the OS and PyTorch report it.
+
+**Learned models:**
+
+| Model | Used by | Architecture | Parameters | Stored as | Weights file | Input | Output | GPU resident / peak |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| YOLO26n-OBB (`best.pt`) | `yolo_obb` | Ultralytics nano oriented-box detector | **2.65 M** | FP32 | 5.7 MB | whole frame, letterboxed to 640 | oriented boxes + confidence | 4.7 / 41 MiB |
+| DINOv3 ViT-S/16 (`dinov3/`) | `dinov3`, `dinov3_cpu` | ViT-Small: 12 layers, 384 wide, 6 heads, patch 16; card-tuned | **21.6 M** | FP32 | 86 MB | 224×224 crop | 384-d CLS embedding | 83 / 94 MiB |
+| RADIOv2.5-B (`radio/`) | `radio`, `radio_cpu` | ViT-Base, patch 16, distilled from several teacher models; general-purpose | **98.2 M** | FP32 | 393 MB | 320×448 crop | 2304-d summary embedding | 375 / 396 MiB |
+| RapidOCR text detector (`det.onnx`) | `ocr` | ONNX, onnxruntime on the CPU | not counted* | | 4.8 MB | title-banner crop | text boxes | CPU only |
+| RapidOCR angle classifier (`cls.onnx`) | `ocr` | ONNX | not counted* | | 0.6 MB | each text box | 0° / 180° | CPU only |
+| RapidOCR recognizer (`rec.onnx`) | `ocr` | ONNX | not counted* | | 10.9 MB | each text box | characters | CPU only |
+
+\*Counting ONNX parameters needs the `onnx` package, which isn't installed.
+
+Weights are stored and kept in FP32. On CUDA the forward pass runs under FP16 autocast (§6.4), so activations are FP16 but the weights in GPU memory are not halved: GPU resident ≈ file size. RADIO has 4.5× DINOv3's parameters and 3× its input pixels, yet runs at about the same speed on the GPU (~12–13 ms, §7.3). At batch size 1, both are limited by per-call overhead, not arithmetic. On the CPU the gap shows: ~37 ms for DINOv3 against ~300 ms for RADIO.
+
+**Everything each identifier and detector loads:**
+
+| Name | Loads | On disk | RAM added | GPU resident / peak |
+| --- | --- | --- | --- | --- |
+| `classical` | nothing (OpenCV only) | 0 | 19 MiB | – |
+| `yolo_obb` | `best.pt` | 5.7 MB | 1,019 MiB† | 4.7 / 41 MiB |
+| `phash` | `phash_table.npz` | 0.04 MB | 5 MiB | – |
+| `ocr` | 3 ONNX models + card names from SQLite | 16 MB | 91 MiB | – |
+| `orb` | `orb.pkl` + `orb.faiss` + `orb.ids.npy` | 175 MB | 287 MiB | – |
+| `sift` | `sift.pkl` + `sift.faiss` + `sift.ids.npy` | 501 MB | 1,132 MiB | – |
+| `dinov3` | weights + `dinov3.faiss` (3,365 × 384) | 92 MB | 442 MiB† | 83 / 94 MiB |
+| `dinov3_cpu` | same | 92 MB | 124 MiB | – |
+| `radio` | weights + `radio.faiss` (3,365 × 2304) | 424 MB | 634 MiB† | 375 / 396 MiB |
+| `radio_cpu` | same | 424 MB | 533 MiB | – |
+
+†Includes libraries the model loads the first time it is built. For `yolo_obb` that is Ultralytics and its modules, most of the 1 GiB. For the GPU identifiers it is the host side of cuBLAS / cuDNN, about 300 MiB more than the same model on the CPU. In a process that already loaded them, the next model adds less.
+
+**What this means:**
+
+- **Smallest:** `phash` (40 KB, ~1 ms) and `classical` (no files) cost almost nothing to load.
+- **Largest in RAM:** `sift`, which holds 1.7 M 128-dimensional descriptors twice: per card for the RANSAC check (`sift.pkl`) and in the FAISS shortlist (`sift.faiss`). That is more RAM than any neural model here, and its index is the biggest thing on disk.
+- **GPU memory is not a limit:** the full live set on the GPU (`yolo_obb` + `dinov3` + `radio`) holds under 0.5 GiB resident and peaks under 0.55 GiB, plus the CUDA context. On the Mac's unified memory this comes out of system RAM, so `sift` and `radio` are the two worth watching there.
+- **Per-run figures:** `04a_run_benchmark.py` logs peak GPU memory for every run (`peak_gpu_mb` in `identifiers.csv` and `pipelines.csv`, §7.5). The smoke run and the full run both matched the peaks above (DINOv3 94 MiB, RADIO 396 MiB).
+
+<a id="sec-2-7"></a>
+
+### 2.7 Tests (`tests/`)
+
+`pytest` runs **296 passed, 1 skipped** on this machine (2026-12-12, ~3.3 min, most of it `test_yolo_detector.py`). `test_yolo_detector.py::test_recall` failed (recall 0.930) until NMS IoU went from 0.45 to 0.70 (§5). The skip is `test_real_mps_round_trip`, which needs an Apple Silicon GPU; on a Mac, `test_real_cuda_round_trip` is skipped instead.
+
+| File | Checks |
+| --- | --- |
+| `conftest.py` | Not a test. Imports `src` first so the MPS fallback is set before torch loads. Shared fixtures: `mock_paths` (a `paths.yaml` redirected into a temp folder), `sample_card_crop` / `sample_gray_crop` (synthetic 360×503 cards with the name and collector number inside the OCR boxes) and `temp_db` (a 3-card catalog with the real schema and images) |
+| `test_db.py` | Catalog loads deterministically and read-only; records are complete and immutable; lookups work; every image exists |
+| `test_device.py` | CUDA → MPS → CPU priority, explicit requests and their errors, the MPS fallback and its warning, FP16 only on CUDA, `sync_device` / `clear_memory` call the right backend, `get_hardware_info` for CUDA, MPS and CPU. Backends are faked so every branch runs on any machine, plus a real round trip on whichever GPU exists; host specs (CPU cores, RAM) |
+| `test_indices.py` | Every real index lines up 1-to-1 with the SQLite ids and matches the current config; every loader fails cleanly on a missing, stale or misaligned file (§3.6); `FoundationIdentifier(device="cpu")` forces CPU + FP32, overrides the config, and asking for a missing GPU raises |
+| `test_ocr_crops.py` | OCR reads an exact reference crop; the title box lines up in every set and for locations (writes `results/test_ocr_crops/name_crops.png`); ≥90% Top-1 at 503 and 300 px |
+| `test_homography.py` | `order_corners` handles every corner permutation and near-45° cards; `warp_card` keeps an upright card, undoes perspective skew, turns sideways cards portrait and rejects a degenerate quad |
+| `test_classical.py` | `classical` on synthetic frames (light cards on a dark table, no data needed): one card at 0°, 20° and −35° is found with IoU > 0.9 and warped to 360×503; several cards come back largest first; a sideways card comes out portrait; nothing for a `None` / empty frame, a blank table, a square, a speck below `min_contour_area_ratio` or a near-full-frame box; `detect_width` still returns full-resolution quads and bbox; `edge_detection` returns every `STEP_NAMES` image; overlapping cards go through occlusion masking |
+| `test_occlusion.py` | Occlusion masking (§5) on synthetic stacked cards: `stacking_pairs` finds the top card in either input order and ignores separate cards, a 2 px overlap and fewer than two quads; `edge_visibility` scores the top card's edge higher and is `None` when an outline never enters the other quad; `crop_homography` maps the quad onto the crop corners; `mask_overlapping_cards` blacks out the lower card's hidden corner (`visible_fraction`, `visible_mask`, `occluded_by`) and leaves the top card untouched |
+| `test_corruptions.py` | Every corruption keeps shape and dtype and changes the image; seeds reproduce; occlusion covers the exact ratio |
+| `test_synthetic.py` | `02b` scenes: exact OBB labels, rounded corners, card-free scenes, overlap limits, reproducible scenes |
+| `test_yolo_detector.py` | `yolo_obb` on the held-out 1,500 test scenes: precision ≥ 0.97, recall ≥ 0.95, mean IoU ≥ 0.88, ≤ 5% of empty scenes with detections. Skips without weights; `--model` picks other weights |
+| `test_evaluation.py` | `StageTimer`, the metrics and the harness's rows on stand-in models (no data needed); startup times for identifiers and detectors; one model load serving several sources; skipping saved runs; util / evaluation modules refusing to run on their own; per-corruption Top-1 separating co-occurring corruptions; `04b`'s model lists matching the harness; `exhaustive.csv` comparing on the same crops; bootstrap error bars (fixed seed, wider when resampling whole scenes); shortlist recall and where misses happen; `logistic_fit` recovers known coefficients, stays finite under perfect separation and gives the log-odds intercept-only; `mean_ci` / `ratio_ci` bracket the estimate, reproduce, widen with clusters and are NaN on empty or zero-denominator input; `peak_memory_mb` is `None` off the GPU (a CUDA check runs when one exists) |
+| `test_ocr_text.py` | `ocr`'s text handling without loading RapidOCR (`_read` stubbed, tiny fixed catalog): `_clean_name` on 12 inputs (cost / stat digits, accents, curly apostrophes, punctuation, empty); `_distance` charges `PREFIX_PENALTY` for a subtitle-less read and still prefers a complete name; `identify` is confident on an exact read or one-edit misread, not on a tie ("mickey mouse") or a far read, returns nothing for an unreadable banner, and caps at the catalog size; locations use their own name box |
+| `test_phash.py` | On the real index: each of 12 reference scans (non-location, spread over the catalog) finds its own hash at distance 0 and is Top-1 by name and confident; scores and `confident` follow the Hamming distances; exactly `top_k` results; a 180 px or grayscale crop gives the same card; repeat calls agree; random noise isn't confident |
+| `test_features.py` | SIFT and ORB (shortlist) on the real indices: the same 12 scans come back Top-1 by name and confident; inliers, ratio-test matches, votes and scores line up with the predictions; `top_k` caps them; a 300 px crop gives the same card; a blank crop returns nothing; ORB exhaustive search agrees with the shortlist (one card, ~8 s) |
+| `test_foundation.py` | DINOv3 and RADIO on the real weights and indices, on `benchmark.yaml`'s device: the 12 scans are Top-1 by name, match themselves at cosine ≥ 0.98 and are confident; scores are the cosine similarities and `confident` follows `min_similarity`; a 180 px crop gives the same card; embeddings are unit length and fit the index; batched and single embeddings agree (cosine ≥ 0.999); GPU and CPU agree (cosine ≥ 0.99, same Top-1) |
+
+`conftest.py` also provides `real_db`, `reference_samples` (the 12 scans, resized as `02a` does) and `check_result`, the `IdentificationResult` contract all three share: plain-int unique catalog ids, at most `top_k`, finite float scores ranked best first, and a bool `confident` that is false when nothing matched. Each file skips when its index or weights aren't built.
+
+---
+
+<a id="sec-3"></a>
+
+## 3. Lookup indices (`data/indices/`)
+
+<a id="sec-3-1"></a>
+
+### 3.1 What an index is and why each identifier needs one
+
+An identifier answers "which of the 3,365 catalog cards is this crop?". Comparing the crop against 3,365 full images at query time would be far too slow, so `02a_build_indices.py` does the expensive part once, offline: it turns every reference image into the compact **representation** that identifier compares, and stores them all in an **index** built for fast search.
+
+Each identifier compares a different representation, so each needs its own index:
+
+| Identifier | Compares | Index | Search |
+| --- | --- | --- | --- |
+| `phash` | one 64-bit fingerprint per card | `phash_table.npz` | brute force, all cards (~1 ms) |
+| `sift` / `orb` | up to ~500 local keypoints per card | `<algo>.pkl` (+ `<algo>.faiss` + `<algo>.ids.npy` for the shortlist) | approximate shortlist, then exact geometric check |
+| `dinov3` / `radio` | one embedding vector per card | `<model>.faiss` + `.ids.npy` + `.meta.json` | exact cosine search, all cards (<1 ms) |
+| `ocr` | the card's name text | none: names come straight from the SQLite catalog | edit distance over 2,652 names |
+
+| File | Size | Rows | Build time |
+| --- | --- | --- | --- |
+| `phash_table.npz` | 41 KB | 3,365 cards | ~10 s |
+| `sift.pkl` | 263 MB | 3,365 cards | ~1.5 min (with `sift.faiss`) |
+| `sift.faiss` + `sift.ids.npy` | 231 MB + 7 MB | 1,683,210 descriptors | (part of `--index sift`) |
+| `orb.pkl` | 101 MB | 3,365 cards | ~1 min (with `orb.faiss`) |
+| `orb.faiss` + `orb.ids.npy` | 67 MB + 7 MB | ~1.68 M descriptors | (part of `--index orb`) |
+| `dinov3.faiss` + `.ids.npy` + `.meta.json` | 5.2 MB | 3,365 × 384-d | **~9 s on GPU** (~2 min on CPU) |
+| `radio.faiss` + `.ids.npy` + `.meta.json` | 31 MB | 3,365 × 2304-d | **~21 s on GPU** (~19 min on CPU) |
+
+DINOv3/RADIO build times are estimated from the measured throughput of a batch of 16 crops (`build_batch_size`), multiplied out to 3,365 cards.
+
+Before any representation is computed, every reference scan is resized to the rectified size (360×503). That way, each index describes exactly what the detector will hand the identifier at query time. Location scans are already portrait (sideways), matching the detector's warp, so they are used as-is.
+
+<a id="sec-3-2"></a>
+
+### 3.2 `phash_table.npz`: perceptual-hash table
+
+**What it is:** a compressed NumPy archive with three arrays:
+
+- `ids`: `int32`, one SQLite card id per row.
+- `hashes`: `uint8`, shape (cards, 64); each row is the card's 64 hash bits stored as 0/1.
+- `hash_size`: the hash width it was built with (8 → 8×8 = 64 bits).
+
+**How a hash is made:** the card is converted to grayscale and shrunk, then a 2-D DCT (discrete cosine transform) splits it into frequency components. The 8×8 lowest-frequency coefficients describe the card's overall light/dark layout. Each bit records whether one coefficient is above or below their median. Fine detail, small noise and JPEG artefacts barely change it; a different card changes many bits.
+
+**What it does at query time:** `phash` hashes the crop the same way, compares it with all 3,365 rows in one NumPy operation, and counts differing bits (the Hamming distance). The fewest differing bits wins.
+
+**Why it's used:** it is the cheapest possible whole-card comparison: 41 KB on disk, ~1 ms per query, no model and no search structure (64 bits × 3,365 cards is small enough to check every row). That makes it the baseline for the benchmark and a fast first pass. The price is that a crop shifted by a few pixels, or glare, flips bits too (§6.2).
+
+<a id="sec-3-3"></a>
+
+### 3.3 `sift.pkl` / `orb.pkl`: per-card keypoints and descriptors
+
+**What it is:** a pickled dictionary:
+
+```text
+{
+  "detector": "SIFT" | "ORB",       # settings the file was built with
+  "max_keypoints": 500,
+  "target_size": (360, 503),
+  "cards": {
+    <card id>: {
+      "pts":  float32 (n, 7)        # x, y, size, angle, response, octave, class_id per keypoint
+      "desc": uint8   (n, 128)      # SIFT: 128 gradient-histogram values per keypoint
+              uint8   (n, 32)       # ORB: 256 binary comparisons, packed into 32 bytes
+    }, ...
+  }
+}
+```
+
+A **keypoint** is a distinctive spot on the card, such as a corner or a blob of contrast. Its **descriptor** summarises the pixels around it, so the same spot can be found again in another photo, even rotated, scaled or partly covered. SIFT descriptors are richer and compared by L2 (Euclidean) distance. ORB descriptors are binary, compared by Hamming distance, and much cheaper to compute and compare.
+
+**What it does at query time:** this file is the **verification** half of `sift` / `orb`. For each candidate card, the query's descriptors are matched against that card's descriptors, and Lowe's ratio test drops ambiguous matches. RANSAC then checks whether the surviving matches' **positions** (`pts` x, y) fit one consistent perspective transform. Real matches line up geometrically and chance matches don't, so the inlier count is a strong signal that the card really is the same one.
+
+**Why it's used, and why it's stored this way:**
+
+- RANSAC needs keypoint positions, not just descriptors, so the per-card layout must be kept. A flat descriptor index alone can't verify geometry.
+- Cards have different numbers of keypoints (usually 500; up to ~503 for SIFT, because OpenCV keeps keypoints tied at the cutoff), so a dictionary of per-card arrays fits better than one rectangular array.
+- Keypoints are stored as plain `float32` rows instead of OpenCV `KeyPoint` objects. Millions of Python objects would make the pickle much bigger and slow to load.
+- It is the only file `*_exhaustive` mode needs, which makes it the ground truth the shortlist is checked against.
+
+<a id="sec-3-4"></a>
+
+### 3.4 `sift.faiss` / `orb.faiss` + `.ids.npy`: global descriptor index (shortlist)
+
+**What it is:**
+
+- **`<algo>.faiss`:** every reference descriptor from every card (~1.68 M rows) in one FAISS IVF (inverted file) index. The descriptor space is split into 4,096 clusters (`features.index_nlist`), and each descriptor is filed under its nearest cluster centre.
+  - SIFT: `IndexIVFScalarQuantizer`, 8-bit, L2 distance. 8-bit storage is lossless here, because SIFT values are already 0–255 (they are stored as `uint8` in the `.pkl`).
+  - ORB: `IndexBinaryIVF`, Hamming distance on the 256-bit descriptors.
+  - The clustering is trained on a fixed-seed sample of 160,000 descriptors, so rebuilds are identical.
+- **`<algo>.ids.npy`:** `int32`, one card id per FAISS row. FAISS only knows row numbers; this file says which card each row's descriptor came from.
+
+**What it does at query time:** this is the **candidate** half of `sift` / `orb` in `shortlist` mode. Each of the query's ~500 descriptors looks up its single nearest neighbour among all 1.68 M reference descriptors, searching only the 2 nearest clusters (`features.index_nprobe`). Each neighbour votes for the card it belongs to, via `.ids.npy`. The 10 most-voted cards (`features.shortlist_size`) go on to RANSAC verification against the `.pkl`.
+
+**Why it's used:** verification is accurate but costs a few milliseconds per card. Running it on all 3,365 cards (`exhaustive` mode) takes 8–20 s per query. One approximate nearest-neighbour search over all descriptors narrows that to 10 cards in 4–20 ms, so `orb` drops to ~30 ms and `sift` to ~80–105 ms. On the test set, the true card was in the shortlist for 50 of 50 queries. Being approximate is fine here, because RANSAC re-checks every shortlisted card exactly.
+
+<a id="sec-3-5"></a>
+
+### 3.5 `dinov3.faiss` / `radio.faiss` + `.ids.npy` + `.meta.json`: embedding indices
+
+**What it is:**
+
+- **`<model>.faiss`:** a FAISS `IndexFlatIP` holding one **embedding** per card: 384 numbers for DINOv3 (its final CLS token), 2,304 for RADIO (its teachers' summary tokens concatenated). Every row is L2-normalized, so inner product equals cosine similarity.
+- **`<model>.ids.npy`:** `int32`, the card id of each row.
+- **`<model>.meta.json`:** the settings the embeddings were made with: `model`, `input_size` (224×224 or 320×448), `target_size` (360×503) and `dim`.
+
+An **embedding** is a neural network's summary of a whole image as a vector. Visually similar images get vectors pointing in similar directions. DINOv3 here was fine-tuned on trading cards with blur, perspective and colour augmentation, so a blurry or tilted photo of a card should still land close to that card's clean scan.
+
+**What it does at query time:** `dinov3` / `radio` embed the crop (on the GPU), normalize it, and compare it with all 3,365 rows. The highest cosine similarity wins.
+
+**Why it's used, and why it's stored this way:**
+
+- **Exact flat search instead of IVF:** 3,365 vectors is tiny. Checking every row takes well under 1 ms, so an approximate index would add error for no speed gain. Nearly all the identifier's time is the network's forward pass, not the search.
+- **`.meta.json`:** an embedding depends on the model and on exactly how the crop was resized before the model saw it. If `benchmark.yaml`'s input size or `camera.yaml`'s rectified size changes, old embeddings no longer match new queries. That wouldn't crash; accuracy would just quietly drop. The sidecar lets the identifier detect this and refuse to load.
+- **One index serves every device:** embeddings from FP16 on CUDA, FP32 on Apple MPS or FP32 on CPU differ only by rounding, so there is no separate GPU or CPU index. `dinov3` and `dinov3_cpu` load the same `dinov3.faiss`. The current files were built on the CPU and scored identically when queried from the GPU (§7.2). `.meta.json` deliberately records no device or precision, because neither makes an index stale.
+
+<a id="sec-3-6"></a>
+
+### 3.6 Alignment and staleness checks
+
+Every index row must point at the right card. A misaligned file doesn't crash; it silently reports the wrong card. Three things guard against that:
+
+1. **Rows follow the SQLite catalog.** `02a_build_indices.py` walks `CardDatabase.all_records()` in primary-key order, so every per-card index (`phash`, the `.pkl`s, the embedding indices) has each catalog id exactly once, in id order. The global descriptor index's `.ids.npy` repeats each card's id once per descriptor, in the `.pkl`'s card order.
+2. **Each file records its build settings, and the loader compares them with the current config:**
+
+   | Index | Records | Refuses to load (`ValueError`) when |
+   | --- | --- | --- |
+   | `phash_table.npz` | `hash_size` | `phash.hash_size` changed |
+   | `<algo>.pkl` | detector, `max_keypoints`, `target_size` | `features.max_keypoints` or the rectified size changed |
+   | `<algo>.faiss` + `.ids.npy` | — | row count or row → card order doesn't match the `.pkl` (e.g. one file rebuilt without the other) |
+   | `<model>.faiss` + `.meta.json` | model, input size, target size, dim | input size, rectified size or model changed; FAISS row count ≠ `.ids.npy` length |
+
+   A missing file raises `FileNotFoundError`. Every error names the `02a_build_indices.py --index …` command that fixes it.
+3. **`tests/test_indices.py` checks both directions:**
+   - The real files match the live catalog: same ids, same order, no duplicates, correct shapes and dimensions, unit-length embeddings, and keypoints inside the 360×503 crop.
+   - Every loader fails cleanly on small temporary indices that are missing, stale or misaligned.
+
+   The keypoint-position check found one corrupt SIFT keypoint (card 3585, x ≈ 5×10²¹) in the earlier build. `sift.pkl` and `sift.faiss` were rebuilt on 2026-11-17 and now pass.
+
+**When to rebuild:**
+
+| You changed | Rebuild |
+| --- | --- |
+| The catalog (`01_ingest_catalog.py` re-run with new cards) | `--index all` |
+| `camera.yaml → rectification` size | `--index all` |
+| `phash.hash_size` | `--index phash` |
+| `features.max_keypoints` or `features.index_nlist` | `--index sift` and/or `--index orb` |
+| `foundation.<model>.input_width/height`, or the model weights | `--index <model>` |
+| Thresholds (`max_hamming_distance`, `lowe_ratio`, `min_inliers`, `min_similarity`, `shortlist_size`, `index_nprobe`, …) | nothing: these are read at query time |
+
+---
+
+<a id="sec-4"></a>
+
+## 4. Setup pipeline
+
+<a id="sec-4-01-ingest-catalog"></a>
+
+### `01_ingest_catalog.py`: catalog → database + images
+
+1. Reads `data/allCards.json`.
+2. Keeps each card's `id`, `simpleName` and full-size image URL.
+3. Downloads the images, 8 at a time, skipping ones already on disk.
+4. Writes `data/lorcana_cards.db` with the single table `cards(id, simple_name, image_path)`.
+
+Result: 3,365 cards (one image returns 404 Not Found on the server) and 2,652 distinct names. A re-run with images present takes a few seconds; a first download takes several minutes.
+
+<a id="sec-4-02a-build-indices"></a>
+
+### `02a_build_indices.py`: reference images → lookup indices
+
+Builds the files described in §3, one `--index` at a time or all of them. `dinov3` and `radio` embed in batches of 16 on whatever `get_device()` picks. The script prints the device, and frees the model and GPU cache before the next model loads.
+
+<a id="sec-4-02b-generate-detector-scenes"></a>
+
+### `02b_generate_detector_scenes.py` / `02c_train_yolo_obb.py`: scans → detector
+
+`02b` renders 7,000 / 1,500 / 1,500 labelled train / val / test scenes (`generate.yaml`, `corruption.yaml`); `02c` trains `models/best.pt` on them (`train.yaml`). See `yolo_obb` in §5.
+
+<a id="sec-4-03c-generate-corrupted-cards"></a>
+
+### `03c_generate_corrupted_cards.py`: scans → corrupted crops
+
+2,000 crops of random cards, each warped from slightly misplaced corners (as a detector's never land exactly) and degraded with the `corruption.yaml` mix. `labels.csv` gives each crop's card id and the corruptions drawn. These are the harness's identifier-only input (§7.5).
+
+---
+
+<a id="sec-5"></a>
+
+## 5. Stage 1: detectors
+
+<a id="sec-5-classical"></a>
+
+### `classical`: contour detector (`src/detection/classical.py`)
+
+#### How it runs
+
+1. Shrinks the frame to 960 px wide for the search. Cards are still cut from the full-resolution frame.
+2. Applies CLAHE (local contrast equalization) to the LAB lightness channel.
+3. Gaussian blur → grayscale → Canny edges, plus a dilated-then-eroded copy that bridges small gaps in outlines.
+4. Fits a minimum-area rotated rectangle to each contour and keeps it only if:
+   - its area is 1–90% of the frame;
+   - its aspect ratio is within 0.15 of 0.716;
+   - its rectangularity is at least 0.9.
+5. Keeps the largest of each set of nested outlines.
+6. Orders the corners TL, TR, BR, BL (rotating sideways cards upright), then applies a perspective warp to 360×503.
+
+**Output:** `DetectedCard(rectified_crop, quad_points, confidence=1.0, metadata={bbox, area_ratio, rectangularity})`, largest card first.
+
+**Time:** ~8 ms per 1080p frame (~24 ms without the 960 px search). The time barely changes with the number of cards.
+
+**Overlaps:** when `detectors.mask_overlaps` is on, the lower of two overlapping cards gets the top card blacked out of its crop (`detection/occlusion.py`).
+
+**Scoring:** `confidence` is always 1.0. The harness scores it against the 02b test scenes (§7.5). On the full run's 1,500 test scenes it found only 9.8% of labelled cards (precision 0.83, mean IoU 0.88) and fired on 3.9% of the card-free scenes: most synthetic scenes are busy, overlapping layouts it was never meant for (§7.6).
+
+#### Limits
+
+- It needs a plain, contrasting background. Touching cards or busy wood grain can merge or be missed.
+- On small cards (~180 px tall), the outline can include a few pixels of table. That shifts pHash noticeably.
+
+<a id="sec-5-yolo-obb"></a>
+
+### `yolo_obb`: learned oriented-box detector (`src/detection/yolo_obb.py`)
+
+#### How it runs
+
+1. Runs YOLO26n-OBB (`models/best.pt`) on the full frame at `imgsz` 640, `conf` 0.50, NMS IoU 0.70 (`benchmark.yaml`), on the runtime device with FP16 on CUDA. NMS was 0.45 until 2026-12-12: at that setting two genuinely overlapping cards (stacks, fanned hands) were often treated as one, and cards 40–55% covered were found only 69% of the time. On 300 test scenes, 0.70 raised recall from 92.8% to 99.75% (precision 99.96% → 99.89%). The full run in §7.6 (2026-12-12) uses 0.70; the first full run (2026-12-08) used 0.45.
+2. Takes each box's 4 corners in full-resolution frame pixels, most confident first.
+3. Warps each to 360×503 with the same `warp_card` as `classical`, so identifiers get identical crops from either detector.
+4. Masks overlaps like `classical` (`detection/occlusion.py`).
+
+**Output:** `DetectedCard(rectified_crop, quad_points, confidence, metadata={bbox, obb_xywhr, angle_deg, class_id, class_name})`.
+
+**Training:** `02b` renders synthetic tables from the reference scans, so labels are exact and nothing is annotated by hand. Labels are always the card's whole outline, even where it is covered, which the warp needs. `02c` fine-tunes Ultralytics' pretrained YOLO26n-OBB on 7,000 scenes for up to 30 epochs and picks `best.pt` on 1,500 val scenes. The idea of pasting reference scans onto backgrounds at known corners follows the detector recipe of [matteot11/open-card-collector](https://github.com/matteot11/open-card-collector) (MIT), adapted for Lorcana and YOLO26.
+
+**Real-camera accuracy:** the cheapest improvement is photos of your own table and playmats with no cards on them, added to `data/backgrounds/` (`paths.yaml` → `detector_training.backgrounds_dir`) before running `02b` again. Half of the scenes use a real photo as their background (the other half are synthetic), so the model sees the surfaces it will actually run on.
+
+**Scoring** (`tests/test_yolo_detector.py`, 1,500 held-out test scenes, polygon IoU ≥ 0.5): at NMS IoU 0.70, precision 0.9986, recall 0.9961, mean IoU 0.936, no detections on any of the 77 card-free scenes (2026-12-12). At the old 0.45 it was precision 0.9994, recall 0.930, mean IoU 0.938: the misses were heavily covered cards that NMS merged with the card on top.
+
+**Time:** 55 ms median per 1024-px scene on the RTX 3060 Ti over the full run's 1,500 test scenes (p95 96 ms), including occlusion masking. Startup is 0.24 s to load plus 1.28 s for the first frame. Not yet profiled or tuned.
+
+#### Limits
+
+- No face-down cards: the catalog has no card-back scan, so `02b` never draws one and the model won't detect face-down cards or decks.
+- Heavily covered cards are the main source of misses (see Scoring).
+
+---
+
+<a id="sec-6"></a>
+
+## 6. Stage 2: identifiers, and how each is scored
+
+All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
+
+- `predicted_ids`: up to `top_k` card ids, best first.
+- `scores`: one number per id in [0, 1], higher is better. **The formula is different for every identifier, so scores are not comparable across identifiers.**
+- `metadata["confident"]`: the identifier's own yes/no on whether Top-1 can be trusted. The sandbox draws Top-1 green when true and orange with "?" when false.
+
+| Identifier | Ranked by | `score` | `confident` when | Threshold in `benchmark.yaml` |
+| --- | --- | --- | --- | --- |
+| `ocr` | Levenshtein edit distance of name (low = good) | 1 − distance ÷ longer name length | best distance ≤ 5 **and** not tied with another name | `ocr.max_edit_distance: 5` |
+| `phash` | Hamming distance of 64-bit hash (low = good) | 1 − bits ÷ 64 | best distance ≤ 14 bits | `phash.max_hamming_distance: 14` |
+| `sift` / `orb` | RANSAC inlier count (high = good) | min(1, inliers ÷ 50) | any card reached ≥ 8 inliers; cards below 8 aren't returned at all | `features.min_inliers: 8` |
+| `dinov3` / `radio` | Cosine similarity of embeddings (high = good) | cosine similarity | Top-1 ≥ 0.80 | `foundation.<model>.min_similarity: 0.80` |
+
+<a id="sec-6-1"></a>
+
+### 6.1 `ocr`: read the name (`src/identification/ocr.py`)
+
+1. Crops the name banner (`camera.yaml → ocr_regions.title_box`; locations use `location_title_box`).
+2. Upscales the crop 3× and adds a 15 px border.
+3. Runs RapidOCR (local ONNX) for detection, angle classification and recognition. The detector input is capped at 960 px.
+4. Normalizes the text to the catalog's `simple_name` format, for example `ARIEL 3 4 On Human Legs` → `ariel on human legs`.
+5. Ranks every name by edit distance. If only the start of a name was read, it is also compared against that many leading words, at a cost of +1 edit.
+
+**Files:** `models/*.onnx` and the database. No index.
+
+**Time:** ~107 of ~110 ms is RapidOCR (CPU).
+
+**Strengths:** independent of the card art and glare on it.
+
+**Weaknesses:**
+
+- Collapses below ~250 px card height, because the version subtitle becomes unreadable. A bare name then ties every version of that character.
+- A few full-art frames print the name outside the title box.
+- It can never tell reprints apart.
+
+<a id="sec-6-2"></a>
+
+### 6.2 `phash`: whole-card perceptual hash (`src/identification/phash.py`)
+
+1. Converts the crop to grayscale.
+2. Takes a DCT and keeps the signs of the 8×8 low-frequency coefficients against their median, giving 64 bits.
+3. Computes the Hamming distance to all 3,365 hashes in one NumPy operation.
+
+**Files:** `phash_table.npz` (§3.2).
+
+**Time:** ~1 ms.
+
+**Strengths:** by far the fastest and smallest.
+
+**Weaknesses:**
+
+- **Sensitive to crop alignment.** A 180 px card cut 7 px too wide moved 12 bits and matched the wrong card, which was reported as confident.
+- It will also be sensitive to glare, sleeves and lighting.
+
+<a id="sec-6-3"></a>
+
+### 6.3 `sift` / `orb`: local keypoints + geometric verification (`src/identification/features.py`)
+
+1. Detects up to 500 keypoints on grayscale: SIFT has 128-value descriptors (L2 distance), ORB has 256-bit descriptors (Hamming distance).
+2. **Candidates** (`features.search`):
+   - `shortlist` (default): each query descriptor finds its nearest neighbour in the global FAISS index (§3.4). Each neighbour votes for its card, and the 10 most-voted cards go on.
+   - `exhaustive` (`sift_exhaustive` / `orb_exhaustive`): every card goes on. This needs only the `.pkl` and is the ground truth the shortlist approximates.
+3. **Verification** per candidate (§3.3): k=2 brute-force matching, Lowe's ratio test (0.75), then a RANSAC homography (5 px) if at least 10 matches survive. Candidates are ranked by inliers, with ratio-test survivors breaking ties.
+
+**Files:** `<algo>.pkl` + `<algo>.faiss` + `<algo>.ids.npy` (exhaustive mode uses only the `.pkl`).
+
+**Device:** CPU only. OpenCV here has no CUDA support and FAISS is `faiss-cpu` (there is no `faiss-gpu` for Windows), so a GPU doesn't change these numbers.
+
+| Time split | Detect + describe | Shortlist search | Verify 10 cards | Total |
+| --- | --- | --- | --- | --- |
+| SIFT | ~22 ms | ~20 ms | ~57 ms | ~80–105 ms |
+| ORB | ~5 ms | ~4 ms | ~23 ms | ~30 ms |
+
+**Shortlist vs exhaustive:** the shortlist is ~250× faster than exhaustive for ORB and ~150–250× for SIFT, with the same Top-1 accuracy (§7). It contained the true card for 50 of 50 test queries at every setting tried.
+
+**Strengths:**
+
+- RANSAC requires matches to fit one geometric transform, so this is the most principled defence against wrong-but-confident answers.
+- Robust to partial occlusion and perspective.
+
+**Weaknesses:**
+
+- Large indices (SIFT ~500 MB).
+- SIFT is ~3× slower than ORB.
+- Reprints with the same art verify equally well.
+
+<a id="sec-6-4"></a>
+
+### 6.4 `dinov3` / `radio`: foundation-model embeddings (`src/identification/foundation.py`)
+
+1. Resizes the crop to 360×503, then to the model input: DINOv3 224×224 (square, as it was trained), RADIO 320×448 (multiples of its 16 px patch).
+2. Converts to RGB [0, 1] and applies the model's mean/std normalization (RADIO normalizes internally).
+3. Runs one forward pass. DINOv3 gives `pooler_output`, its final CLS token (384-d). RADIO gives its summary vector (2304-d, its teachers' CLS tokens concatenated).
+4. L2-normalizes the vector and searches the exact `IndexFlatIP` (§3.5), where inner product equals cosine similarity. The search takes well under 1 ms; nearly all the time is the forward pass.
+
+**Device** (`src/utils/device.py`): with `runtime.device: auto`, `get_device()` picks the best backend the machine has.
+
+| Machine | Device | Precision | Notes |
+| --- | --- | --- | --- |
+| Windows + NVIDIA (this PC) | `cuda` | FP16 (autocast) | Needs a CUDA torch build; torch 2.15 is only published for `cu132`; `uv sync` installs it from that index (see `pyproject.toml`) |
+| Apple Silicon Mac | `mps` | FP32 | The standard PyPI torch that `uv sync` installs includes MPS. Any op without an MPS kernel runs on the CPU instead of crashing, because `src/__init__.py` sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before torch is imported. `get_device()` warns if it's off |
+| Anything else | `cpu` | FP32 | — |
+
+- Setting `device: cuda` or `mps` explicitly raises an error if that backend is missing, rather than quietly falling back to the CPU.
+- FP16 is CUDA-only (`supports_fp16`). On the 150-card test it gave the same Top-1 as FP32 on the CPU.
+- Measured on this PC: peak GPU memory is 94 MiB for DINOv3 and 396 MiB for RADIO (§2.6, matched by the full run), so both fit easily in 8 GB, even together.
+
+**GPU vs CPU side by side:** passing `device="cpu"` (or choosing `dinov3_cpu` / `radio_cpu` in the sandbox) forces the CPU, the same way `search="exhaustive"` gives the `sift` / `orb` baseline. It uses the same model, index and code; only the device and precision change.
+
+| | `dinov3` (GPU, FP16) | `dinov3_cpu` (FP32) | `radio` (GPU, FP16) | `radio_cpu` (FP32) |
+| --- | --- | --- | --- | --- |
+| Median (p95) per card | 11.8 ms (12.9 ms) | 39.7 ms (44.5 ms) | 12.3 ms (13.2 ms) | 378 ms (415 ms) |
+| GPU speed-up | **3.4×** | — | **31×** | — |
+| 5 cards in a row | 62 ms | 186 ms | 62 ms | 1,922 ms |
+| Embed the catalog (`02a --index …`) | ~9 s | ~2 min | ~21 s | ~19 min |
+| Top-1 @ 503 / 300 / 180 px | 100 / 100 / 100% | 100 / 100 / 100% | 100 / 100 / 100% | 100 / 100 / 100% |
+| Exact printing @ 300 / 180 px | 98.0 / 94.7% | 98.0 / 94.7% | 96.7 / 95.3% | 96.7 / 95.3% |
+| Peak GPU memory | 94 MiB | — | 396 MiB | — |
+
+- **The GPU erases the difference between the models.** On the CPU, RADIO's bigger network (2304-d output, 320×448 input) costs ~10× DINOv3. On the GPU both finish in ~12 ms, because what remains is mostly the fixed cost of resizing, copying the crop to the GPU and launching the work, not the model itself.
+- **Accuracy is identical:** every Top-1 and exact-printing figure matches between FP16 on the GPU and FP32 on the CPU.
+
+**Files:** `models/<model>/`, `<model>.faiss` + `.ids.npy` + `.meta.json`.
+
+**Strengths:**
+
+- On the GPU, both run at ~12 ms per card, so about two cards fit in a 33 ms frame.
+- On the GPU, RADIO is no slower than DINOv3; on the CPU it is ~10× slower (see the side-by-side table).
+- DINOv3 is card-tuned (trained with blur, perspective and colour augmentation) and has a tiny index.
+- Neither model depends on text size or keypoints.
+
+**Weaknesses:**
+
+- `identify()` embeds one crop per forward pass, so 5 cards take ~5× as long (~62 ms on the GPU). `extract_embeddings()` already accepts a batch, so batching all cards in a frame is an easy future speed-up.
+- Start-up (model + index load) is 0.6 s for DINOv3 and 1.35 s for RADIO on the GPU in the full run, once the process has already set up CUDA. The first GPU model in a fresh process (as in the sandbox) also pays several seconds of CUDA initialization.
+- RADIO's index is 6× bigger than DINOv3's.
+- The 0.80 confidence threshold has **not been validated** on non-cards. That's a detector question: a crop with no card only reaches an identifier through a false detection. `pipelines.csv`'s `fp_confident` shows what happens then (full run: `yolo_obb` made only 8 such boxes in 1,500 scenes). Cards missing from the catalog are still untested.
+
+---
+
+<a id="sec-7"></a>
+
+## 7. Comparison
+
+<a id="sec-7-1"></a>
+
+### 7.1 How the comparison is scored
+
+For each of the 150 sample cards at each simulated height:
+
+- **Top-1:** Top-1's `simple_name` equals the true card's name. Names are compared rather than ids because reprints share a name and often identical art.
+- **Top-5:** the true name is anywhere in the top 5.
+- **Exact printing:** Top-1 id equals the true id, which is stricter.
+- **Confident & wrong:** `confident` was true but Top-1 was wrong. **This is the worst live failure**, because the UI shows a green, wrong label.
+- **Latency:** wall-clock time of `identify()` on one crop after one warm-up call; median and p95. GPU timings call `sync_device()` before and after, so they include all queued GPU work.
+- **Start-up:** time to construct the identifier (load model and index).
+- **5-card table:** a synthetic 1080p green table with five 320 px cards, through `classical` and then the identifier; cards named correctly and total identification time. The `dinov3` / `radio` rows (GPU and `_cpu`) time 5 sequential `identify()` calls, as the sandbox's background process makes them.
+
+Exhaustive modes were run on a 12-card sample at 300 and 180 px only, because each query takes 8–40 s.
+
+<a id="sec-7-2"></a>
+
+### 7.2 Accuracy
+
+| Identifier | Top-1 @ 503 / 300 / 180 px | Top-5 @ 180 px | Exact printing @ 300 px | Confident & wrong @ 180 px |
+| --- | --- | --- | --- | --- |
+| `phash` | 100 / 100 / 100% | 100% | 96.7% | 0% |
+| `orb` | 100 / 100 / 100% | 100% | 97.3% | 0% |
+| `sift` | 100 / 100 / 100% | 100% | 98.7% | 0% |
+| `dinov3` (GPU, FP16) | 100 / 100 / 100% | 100% | 98.0% | 0% |
+| `dinov3_cpu` (FP32) | 100 / 100 / 100% | 100% | 98.0% | 0% |
+| `radio` (GPU, FP16) | 100 / 100 / 100% | 100% | 96.7% | 0% |
+| `radio_cpu` (FP32) | 100 / 100 / 100% | 100% | 96.7% | 0% |
+| `ocr` | 98.7 / 96.7 / 35.3% | 61.3% | 77.3% | 2.7% |
+| `orb_exhaustive` (n=12) | — / 100 / 100% | 100% | 91.7% | 0% |
+| `sift_exhaustive` (n=12) | — / 100 / 100% | 100% | 100% | 0% |
+
+**Reading this table:** on clean reference crops, every image-based identifier is perfect, so **this test does not separate them**. It only shows that each one works end to end, that FP16 on the GPU costs no accuracy, and that OCR depends on card size. The OCR @ 180 px figure swings between runs (48.6% in an earlier run, 35.3% now); treat it as "unusable" rather than as a precise number. Separating the image methods needs real footage and the corruption sweeps (blur, tilt, glare, occlusion) in `benchmark.yaml`. The full benchmark run (§7.6) does separate them on the sweeps.
+
+<a id="sec-7-3"></a>
+
+### 7.3 Latency and cost
+
+| Identifier | Median (p95) per card | Start-up | 5-card table | Index on disk | Fits a 33 ms frame? |
+| --- | --- | --- | --- | --- | --- |
+| `phash` | 1 ms (2 ms) | 0.01 s | 5/5, 6 ms | 41 KB | Yes, even with 5 cards |
+| `dinov3` (GPU) | 12 ms (13 ms) | 0.5 s | 5/5, ~62 ms | 5 MB (+86 MB model) | ~2 cards |
+| `radio` (GPU) | 12 ms (13 ms) | 1.35 s | 5/5, ~62 ms | 31 MB (+393 MB model) | ~2 cards |
+| `orb` | 30 ms (70 ms) | 0.26 s | 5/5, 190 ms | 175 MB | 1 card at the median |
+| `dinov3_cpu` | 40 ms (45 ms) | 0.08 s | 5/5, 186 ms | 5 MB (+86 MB model) | No |
+| `sift` | 80–105 ms (170 ms) | 0.94 s | 5/5, 612 ms | 501 MB | No |
+| `ocr` | 110 ms (255 ms) | 0.44 s | 5/5, 701 ms | none (+16 MB models) | No |
+| `radio_cpu` | 378 ms (415 ms) | 0.51 s | 5/5, 1,922 ms | 31 MB (+393 MB model) | No |
+| `orb_exhaustive` | ~8 s (15 s) | 0.06 s | — | 101 MB | No: offline baseline only |
+| `sift_exhaustive` | ~14–20 s (20–39 s) | 0.56 s | — | 263 MB | No: offline baseline only |
+
+Start-up is the full run's `load_ms` (§7.6): building the model and loading its index, after the benchmark has already paid the one-off process costs (imports, CUDA context, cuBLAS / cuDNN; §7.5). The `*_cpu` variants load fastest because their weights are still in the OS file cache from the GPU run just before. In a fresh process every model also pays ~2.15 s of shared imports, and the GPU models a slow first call; §7.7 has those cold figures.
+
+On the GPU, DINOv3 and RADIO are now the **fastest identifiers after pHash**, and they have the tightest p95 of the useful options. Their cost doesn't depend on image content, unlike SIFT/ORB, whose verification time varies with how many keypoints match.
+
+<a id="sec-7-4"></a>
+
+### 7.4 Summary of trade-offs
+
+| | Best at | Main risk | Use it for |
+| --- | --- | --- | --- |
+| `phash` | Speed, size | Crop misalignment, glare: confident-wrong at the threshold edge | First pass on well-cropped cards |
+| `dinov3` | Learned robustness to blur, perspective and colour (by training); fast, steady latency on GPU | Unvalidated confidence threshold; 3.4× slower on CPU (`dinov3_cpu`) | Default live identifier on a GPU machine (CUDA or Apple Silicon) |
+| `radio` | General-purpose features; same GPU speed as DINOv3 | Not card-tuned; 393 MB model; 6× DINOv3's index; 31× slower on CPU (`radio_cpu`) | Research comparison against the card-tuned DINOv3; GPU only in practice |
+| `dinov3_cpu` / `radio_cpu` | Baseline the GPU speed-up is measured against | Same accuracy, 3.4× / 31× the time | GPU-vs-CPU latency comparison |
+| `orb` | Speed with geometric verification, no GPU needed | Fewer, weaker keypoints in blur or low light | Default live identifier on a CPU-only machine |
+| `sift` | Strongest keypoint matching | 3× ORB's time, 500 MB index | When ORB fails to verify |
+| `ocr` | Independent of art | Card size ≥ ~250 px required; can't split reprints | Tie-breaker or cross-check on large cards |
+| `*_exhaustive` | Ground truth for the shortlist | Seconds per card | Validating shortlist settings offline |
+
+<a id="sec-7-5"></a>
+
+### 7.5 Benchmark (`04a_run_benchmark.py` on `src/evaluation/`)
+
+§7.2–7.3 were measured on clean crops by hand. `04a_run_benchmark.py` replaces them with logged, repeatable runs:
+
+```text
+python scripts/04a_run_benchmark.py                                   # the full run (102 runs)
+python scripts/04a_run_benchmark.py --limit 200 --scene-limit 100     # smoke run on a slice
+python scripts/04a_run_benchmark.py --dry-run                         # list the runs, run nothing
+python scripts/04a_run_benchmark.py --source corrupted_cards --identifiers phash,dinov3 --sweep blur
+python scripts/04a_run_benchmark.py --source scenes --detectors yolo_obb --pipeline-identifiers none,dinov3
+python scripts/04a_run_benchmark.py --run-name full_1208 --resume     # carry on after a crash / Ctrl-C
+python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
+```
+
+**What the full run does:**
+
+1. Every identifier (`--identifiers all`, the default) on the 2,000 crops from 03c, except the two `*_exhaustive` baselines: they take seconds per card, so they run on only the first `--exhaustive-limit` crops (default 100) with `--exhaustive-warmup` warm-up calls (default 1), adding about 55 min (`sift_exhaustive` ~18 s and `orb_exhaustive` ~6 s per crop in the 2026-12-12 run). `--identifiers live` leaves them out.
+2. The same crops at every non-zero `benchmark.yaml corruption_sweeps` level (`--sweep`, default all of blur, tilt, glare, occlusion). The plain run counts as level 0. Each model loads once for its plain run and all its sweep levels. `--sweep-identifiers` defaults to the identifiers minus the `*_cpu` baselines, which match the GPU model's accuracy at ~10× the time.
+3. `--detectors` (default `classical,yolo_obb`) × `--pipeline-identifiers` (default `none,phash,orb,dinov3`; `none` scores the detector alone) on the 1,500 test scenes from 02b.
+
+**Output**, one folder per `--run-name` (default: the start time):
+
+| File | Compares |
+| --- | --- |
+| `raw_logs/<run>/<source>__<pipeline>.{cards,frames}.csv`, `.meta.json` | Raw rows of every run (see below) |
+| `summary_tables/<run>/identifiers.csv` | Identifiers on the plain crops: Top-1/5 by id and name with error bars (`top1_lo` / `top1_hi`), `confident` calibration, for `sift` / `orb` `shortlist_recall` and where misses happened (`miss_not_shortlisted` / `miss_after_shortlist`), median / p95 / mean ms, fps, `load_ms`, `first_call_ms`, peak GPU memory, errors |
+| `sweeps.csv`, `sweeps_top1.csv`, `sweeps_top5.csv` | Accuracy (Top-1 and Top-5 with error bars) and latency per identifier × corruption × level; Top-1 and Top-5 as wide tables (identifier × level) |
+| `exhaustive.csv` | `sift` / `orb` (shortlist) vs. their `*_exhaustive` baseline on exactly the same 100 crops (`--exhaustive-limit`): Top-1 by id and name, how often both pick the same card, how many crops only one of them got right, median ms and speed-up. Shows what the shortlist costs in accuracy |
+| `corruptions.csv` | Top-1 per identifier × 03c corruption on the plain crops: with vs. without, the raw difference, and `adjusted_effect` (a logistic regression over every corruption flag, so co-occurring corruptions are held apart), plus a `(none)` row for clean crops. Built from the raw logs joined to `labels.csv`, so it needs no extra run |
+| `detectors.csv` | Precision and recall with error bars (resampling whole scenes), mean IoU, false detections on card-free scenes, detect ms, startup |
+| `pipelines.csv` | Detector + identifier: detector recall and end-to-end Top-1 with error bars (resampling whole scenes), end-to-end Top-5 (found **and** named right), Top-1 on found cards only, detect / identify / total ms per frame, end-to-end fps, total startup, peak memory. By card height in the frame (`benchmark.yaml evaluation.card_height_bands_px`, default <150 / 150–190 / 190–300 / 300+ px): `cards_<band>` labelled, `found_<band>` scanned, `found_top1_<band>` and `e2e_top1_<band>`. By crop orientation: `upright_share`, `found_upright` / `found_turned` and Top-1 on each |
+| `startup.csv` | Every model: load, cold first call, warm median, and how much slower the cold call is |
+| `latency.csv` | Every run × stage (detect, identify, frame total): count, mean, median, p95, min, max, fps |
+| `run.json` | Arguments, hardware, git commit |
+
+**Charts:** `python scripts/05_generate_plots.py [--run-name <run>] [--format svg] [--only sweeps_top1,...]` draws the newest run (or `--run-name`) into `results/figures/<run>/`:
+
+- **Identifiers:** `identifier_accuracy_vs_latency`, `identifier_top1_vs_top5`, `identifier_latency_spread` (from the raw logs).
+- **Damage:** `sweeps_top1`, `sweeps_top5`, `corruption_effects` (heatmap from `corruptions.csv`; bold = a real effect).
+- **`sift` / `orb`:** `exhaustive_vs_shortlist`, `shortlist_misses`.
+- **Pipelines:** `pipeline_accuracy`, `pipeline_accuracy_by_size` (Top-1 on found cards per card-height band, one panel per detector, each band labelled with the cards scanned), `pipeline_accuracy_by_orientation` (upright vs. turned crops), `pipeline_latency_breakdown`, `pipeline_latency_vs_cards` (from the raw frame logs).
+- **Start-up:** `startup` (warm process, from `04a`); `startup_cold` and `memory_cold` (from `04b`: the run's own folder if it holds `startup_cold_summary.csv`, else the newest `04b` run).
+
+Error bars and bands are drawn wherever the table has `*_lo` / `*_hi` columns. A chart whose input is missing is skipped with a note.
+
+Each run is saved as soon as it finishes, so an interrupted benchmark loses only the run in progress. Restarting without `--resume` on a folder that already has runs is refused.
+
+**Two kinds of run** (the harness):
+
+- **Identifier only** (`run_identifier`): one row per crop.
+- **Detector + identifier** (`run_pipeline`): each detection is matched one-to-one to a labelled card at polygon IoU ≥ 0.5. Matched crops are identified and scored against that card. A labelled card the detector missed is a miss end to end (`rank` -1). A detection that matches no card is logged with an empty `true_id`, as a negative for the `confident` flag. There is also one frame row with cards found and the detect / identify / total time. With identifier `None`, only the detector is scored.
+
+**Startup latency:** `meta["startup"]` holds `load_ms` (building the model: weights, index, ONNX sessions) and `first_call_ms` (the cold first inference, before warm-up). Pipelines log both for the detector and the identifier. The script pays the one-off process costs before timing anything. It imports torch, faiss, transformers' model code and scipy's FFT (which imagehash imports on pHash's first call), creates the GPU context, and runs a matmul and a conv in FP32 and FP16. Without that, the first GPU model to load was charged ~15 s for CUDA setup and the next ~3 s for cuBLAS / cuDNN, whichever model it was. With it, startup no longer depends on load order (`dinov3` ~0.3–0.4 s, `radio` ~0.9–1 s, `yolo_obb` ~0.16 s load + ~0.9 s first frame). These are the model's own costs, not what a user waits for when an app starts; that is `04b_measure_startup.py`'s job (§7.7).
+
+**How it is fair:** every model gets the same inputs in the same order. Each run starts with `runtime.warmup_frames` untimed passes (`--warmup` overrides). `StageTimer` syncs the models' GPUs before and after each stage. Models are built one at a time, and `clear_memory` runs before the next one loads. Each sweep crop's random draws (tilt axis, glare position, covering shape) depend on the crop, not the level, so going up a level changes only the strength. Sweeps are applied when a crop is loaded, so a long sweep list holds no images in memory.
+
+**Metrics** (`metrics.py`):
+
+- `identification_summary`: Top-1 / Top-5 by id (exact printing) and by name (any reprint), plus the `confident` flag's coverage, precision and recall.
+- `fp_confident` (pipelines): the share of false detections (boxes matching no labelled card) that the identifier still called confident. `n_negatives` is how many there were, so you can tell whether the share means anything.
+- **Error bars** (`bootstrap_ci`): every `*_lo` / `*_hi` column is the middle 95% of 1,000 resamples of the scored rows, with a fixed seed so tables are reproducible. Pipelines and detectors resample whole scenes, since cards in one scene aren't independent; `exhaustive.csv`'s `top1_diff` resamples the crops both versions saw (a paired comparison); `corruptions.csv` refits the regression on each resample. They're calculated from the raw logs, so `--summarize-only` adds them to older runs.
+- `shortlist_recall` (`sift` / `orb`): the identifier now logs its shortlist, and the harness the true card's place in it (`shortlist_rank`). Splits each miss into "never shortlisted" and "shortlisted but RANSAC picked another card". Needs a run made after this change.
+- Median and p95 ms, and FPS.
+- `size_orientation_summary` (pipelines): the harness logs each labelled card's height in the frame (`card_height_px`, from its labelled outline) and, for found cards, how the detector's crop is turned against the printed card (`orientation`, clockwise quarter turns from `crop_rotation`; 02b's manifest stores each card's corners as printed). Splits Top-1 by height band and by upright vs. turned crops.
+- `detection_summary`: precision, recall, mean IoU of found cards, the share of card-free frames with any detection, and median and p95 detect ms.
+- `.meta.json`: holds the peak GPU memory (CUDA peak; MPS current driver memory), startup times, hardware, git commit and the `benchmark.yaml` used.
+
+**From Python**, without the script:
+
+```python
+from src.utils.db import CardDatabase
+from src.evaluation.harness import Harness, load_corrupted_cards, load_scenes, sweep
+
+db = CardDatabase()
+h = Harness(db)
+crops = load_corrupted_cards(db)
+runs = h.run_identifiers(["phash", "dinov3"],
+                         {"plain": crops, "blur15": list(sweep(crops, "blur", 15))})  # one load each
+runs += h.run_pipelines(["yolo_obb"], [None, "dinov3"], load_scenes(db, "test"))
+for r in runs: r.save()
+```
+
+<a id="sec-7-6"></a>
+
+### 7.6 Results: full run vs. smoke run
+
+**Full run:** `20261212_223630` (2026-12-12 22:36 → 2026-12-13 02:17, about 3 h 41 min; git `3c2ee84`, NMS IoU 0.70; RTX 3060 Ti 8 GB, Windows 11, torch 2.15 + CUDA 13.2). Default arguments: 102 runs, every identifier on all 2,000 crops (the two `*_exhaustive` baselines on the first 100), all four sweeps, and both detectors × `{none, phash, orb, dinov3}` on all 1,500 test scenes (14,338 labelled cards). Tables: `results/summary_tables/20261212_223630/`; charts: `results/figures/20261212_223630/`. Square brackets are 95% bootstrap ranges (§7.5).
+
+It replaces the first full run, `20261208_160447` (git `1ae604f`, NMS IoU 0.45, `--identifiers live`, before error bars, shortlist recall and Top-5 sweeps existed). Identifier accuracy is identical to 3 decimals between the two runs (same crops, deterministic models). Warm latencies are 3–25% lower in the new run, and the pipelines changed because `yolo_obb` recall went from 93.0% to 99.6% (§5).
+
+**Smoke run:** 2026-12-08, 30 crops, 10 scenes, blur sweep only, warm-up 3. Its log folder is gone, so the smoke figures below are the rounded ones recorded at the time. "—" means it wasn't recorded.
+
+#### Identifiers on the plain crops
+
+| Identifier | Smoke Top-1 | Full Top-1 (n=2,000) | Full Top-5 | Full name Top-1 | Smoke median ms | Full median (p95) ms | Full `confident` coverage / precision |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `sift` | 97% | **97.7%** [96.9, 98.3] | 99.8% | 99.8% | 103 | 95 (183) | 100% / 97.7% |
+| `orb` | 93% | 94.5% [93.4, 95.5] | 98.9% | 99.4% | 30 | 29 (78) | 99.95% / 94.5% |
+| `dinov3` (GPU) | 90% | 89.0% [87.7, 90.4] | 97.6% | 96.7% | 12 | 11.4 (12.5) | 79% / 92.5% |
+| `dinov3_cpu` | 90% | 89.0% [87.7, 90.4] | 97.6% | 96.7% | 37 | 36 (40) | 79% / 92.5% |
+| `radio_cpu` | 80% | 85.4% [83.8, 86.9] | 97.1% | 95.4% | 296 | 267 (324) | 72% / 88.6% |
+| `radio` (GPU) | 73% | 85.3% [83.7, 86.8] | 97.1% | 95.4% | 13 | 12.2 (12.4) | 72% / 88.5% |
+| `ocr` | 63% | 60.8% [58.8, 63.1] | 64.9% | 75.6% | 112 | 98 (222) | 71% / 79.3% |
+| `phash` | 67% | 59.1% [57.0, 61.1] | 73.9% | 63.5% | 0.9 | 0.87 (0.90) | 90% / 64.7% |
+| `sift_exhaustive` (n=100) | — | 95% [90, 99] | 100% | 98% | — | 18,249 (47,649) | 100% / 95% |
+| `orb_exhaustive` (n=100) | — | 92% [86, 97] | 100% | 100% | — | 6,158 (14,009) | 100% / 92% |
+
+With 2,000 crops the error bars are about ±1 point, so every gap in the ranking is real except `dinov3` vs. `dinov3_cpu` and `radio` vs. `radio_cpu`, which are the same model. On 100 crops (`*_exhaustive`) they are ±4–6 points.
+
+#### Top-5: how often the right card is among the first five
+
+Top-5 is far higher than Top-1 for the embeddings (`dinov3` 89.0 → 97.6%, `radio` 85.3 → 97.1%) and for `phash` (59.1 → 73.9%), and barely higher for `sift` (97.7 → 99.8%), `orb` (94.5 → 98.9%) and `ocr` (60.8 → 64.9%). So the embeddings nearly always rank the right card near the top; most of their misses are a reprint or a look-alike placed first, which matches their name Top-1 (96.7% / 95.4%). A second check over just the top five (for example RANSAC on `dinov3`'s five) would recover most of them. `ocr` misses are not near misses: when it reads the name wrong, the right card is usually not in its list at all. Under the sweeps (`sweeps_top5.csv`) the embeddings keep Top-5 at or above 92% at every level, including occlusion 0.3 (`dinov3` 92.2%).
+
+#### Shortlist vs. exhaustive (`sift` / `orb`)
+
+`sift` and `orb` first vote over a FAISS index of every card's descriptors and keep a shortlist; only those cards get the ratio test and RANSAC. The `*_exhaustive` baselines skip the shortlist and verify against every card (`exhaustive.csv`, the same 100 crops):
+
+| Shortlist | Top-1 shortlist → exhaustive | Difference | Same Top-1 card | Only exhaustive right / only shortlist right | Median ms shortlist → exhaustive | Speed-up |
+| --- | --- | --- | --- | --- | --- | --- |
+| `orb` | 91% → 92% | +1 [0, +3] point | 99% | 1 / 0 | 27 → 6,158 | **232×** |
+| `sift` | 95% → 95% | 0 [0, 0] | 98% | 0 / 0 | 99 → 18,249 | **184×** |
+
+**The shortlist costs at most one card in a hundred and is about 200× faster.** `exhaustive.csv` first showed `same_top1` 0.0 for `orb`: a bug in building the table, not a result. One `orb` crop returned no card, so its `top1_id` column was read as float (`128.0`), and `04a_run_benchmark.py` compared ids as strings. It now compares them as numbers, and the 2026-12-12 table was corrected by hand to the value recomputed from the raw logs (99/100).
+
+**Shortlist recall** (`identifiers.csv`, all 2,000 crops): the right card is in the shortlist for 99.8% of crops with `sift` and 99.0% with `orb`. Splitting the misses (`shortlist_misses` chart):
+
+| | Right | Wrong, never shortlisted | Wrong, shortlisted but RANSAC picked another card |
+| --- | --- | --- | --- |
+| `sift` | 97.7% | 0.2% | 2.2% |
+| `orb` | 94.5% | 1.1% | 4.5% |
+
+So the shortlist is not where these identifiers fail. 82% (`orb`) to 94% (`sift`) of the misses happen in verification, mostly a reprint with the same art winning RANSAC; name Top-1 is 99.8% / 99.4%. A bigger shortlist would not help. Better tie-breaking between printings (set symbol, collector number) would.
+
+#### Blur sweep (Top-1 at blur 0 → 15)
+
+| Identifier | Smoke | Full |
+| --- | --- | --- |
+| `sift` | 97 → 83% | 97.7 → 91.5% |
+| `orb` | 93 → 77% | 94.5 → 84.0% |
+| `dinov3` | held steady | 89.0 → 87.1% |
+| `radio` | held steady | 85.3 → 75.9% |
+| `ocr` | 63 → 13% | 60.8 → 10.7% |
+| `phash` | — | 59.1 → 58.9% |
+
+#### Detectors and pipelines on the scenes
+
+| Run | Smoke | Full |
+| --- | --- | --- |
+| `yolo_obb` recall / median detect ms | 91% / ~65 | **99.6%** [99.5, 99.7] / 53 (precision 99.9%, mean IoU 0.94, no detections on the 77 card-free scenes) |
+| `classical` recall / median detect ms | 13% / ~13 | 9.8% [9.1, 10.4] / 14 (precision 82.7%) |
+| `yolo_obb + orb` end-to-end Top-1 / median (p95) ms per frame | 68% / ~350 | **58.3%** [56.2, 60.5] / 236 (909) |
+| `yolo_obb + dinov3` | 50% / ~220 | 41.0% [39.5, 42.4] / 154 (299) |
+| `yolo_obb + phash` | — | 17.4% [16.7, 18.0] / 62 (116) |
+| `classical + orb` | — | 7.0% [6.4, 7.5] / 26 (113) |
+| `classical + dinov3` | — | 5.6% [5.2, 6.1] / 26 (63) |
+| `classical + phash` | — | 2.3% [2.1, 2.6] / 15 (26) |
+
+End-to-end Top-5 (found **and** the right card in the first five): `yolo_obb + orb` 61.9%, `+ dinov3` 53.8%, `+ phash` 23.3%. The jump for `dinov3` (+12.8 points) is again its near misses.
+
+**What changed from smoke to full:**
+
+- **The ranking held.** `sift` > `orb` > `dinov3` > `radio` > `ocr` ≈ `phash` on the crops, and `yolo_obb + orb` is still the best pipeline. Most identifier figures moved by 1–3 points. The exceptions were the ones 30 crops couldn't pin down: `radio` +12 points, `phash` −8.
+- **The smoke run was too optimistic about the pipelines.** End-to-end Top-1 dropped about 9–10 points on the full scene set (`yolo_obb + orb` 68 → 58.3%, `+ dinov3` 50 → 41.0%).
+- **The blur sweep was more forgiving at scale.** `sift` lost 6 points at blur 15, not 14; `orb` lost 10, not 16. `radio` was not steady: it lost 9 points.
+
+**What the full run shows:**
+
+- **Crops from scenes are much harder than the 03c crops.** The same identifier on cards `yolo_obb` found scores far lower (`found_top1`): `orb` 94.5 → 58.5%, `dinov3` 89.0 → 41.1%, `phash` 59.1 → 17.5%. With recall now 99.6%, the detector finds almost every card; identifying the detected crop is the bottleneck. That points at the crop itself: overlap masking, cards partly covered, and the rectification. This is the biggest gap in the pipeline. The cards NMS IoU 0.70 now recovers are mostly heavily covered ones, so `found_top1` dipped slightly (`orb` 59.7 → 58.5%) while end-to-end Top-1 rose (55.5 → 58.3%).
+- **Card size and orientation explain most of the gap** (`pipelines.csv` size / orientation columns, backfilled into this run on 2026-12-13 by re-running only the detectors: the matches were identical). Top-1 on cards `yolo_obb` found, by the card's height in the frame:
+
+  | Card height | Cards scanned | `orb` | `dinov3` | `phash` |
+  | --- | --- | --- | --- | --- |
+  | < 150 px | 7,520 (53%) | 44.6% | 29.0% | 18.0% |
+  | 150–190 px | 2,786 (20%) | 64.1% | 47.2% | 19.1% |
+  | 190–300 px | 3,376 (24%) | 79.4% | 58.9% | 16.1% |
+  | 300+ px | 600 (4%) | **89.0%** | 64.7% | 11.2% |
+
+  The 02b scenes are 1,024 px on the long side with up to 20 cards, so half the cards are under 150 px tall (the 03c crops are 503 px). At 300+ px, `orb` is close to its 94.5% on the 03c crops. And `warp_card` picks a crop's top edge from the box's geometry, not the card's content, so **49% of `yolo_obb`'s crops come out turned (almost all upside down)**. `orb` doesn't mind (58.7% upright vs. 58.4% turned), but `dinov3` drops from 56.0% to 26.7% and `phash` from 35.4% to 0%. That is also why `dinov3` and `phash` gain little from bigger cards in the table above: half of every band is upside down. Opponents' cards on a real table are upside down too, so this is not only a test-set effect.
+- **Many embedding misses are the wrong printing of the right card.** `dinov3` gets the name right 96.7% of the time but the exact printing only 89.0%. `radio` is 95.4% vs. 85.3%.
+- **The sweeps (full run, Top-1 at the strongest level):**
+
+  | Identifier | Plain | Blur 15 | Tilt 35° | Glare 0.6 | Occlusion 0.3 |
+  | --- | --- | --- | --- | --- | --- |
+  | `sift` | 97.7% | 91.5% | 97.5% | 97.8% | 96.2% |
+  | `orb` | 94.5% | 84.0% | 93.8% | 91.0% | 92.0% |
+  | `dinov3` | 89.0% | 87.1% | 88.3% | 88.3% | 81.3% |
+  | `radio` | 85.3% | 75.9% | 84.5% | 84.9% | 72.7% |
+  | `ocr` | 60.8% | 10.7% | 57.0% | 59.3% | 42.6% |
+  | `phash` | 59.1% | 58.9% | 58.9% | 38.9% | 7.3% |
+
+  Tilt barely matters to anything at these levels. `sift` is the most robust overall. `dinov3` loses the least to blur. `phash` falls apart once any part of the card is covered, and `ocr` once it is blurred. The `sweeps_top1` / `sweeps_top5` charts draw the 95% ranges as bands; at n=2,000 they are about ±1–2 points, so a drop of 2 points or less (all of tilt, `sift` under glare) is within noise.
+- **The `confident` flag:** `sift` and `orb` flag nearly everything, so their precision is just their accuracy. `dinov3` is pickier (79% coverage, 92.5% precision). In the pipelines, `dinov3` was never confident on a false detection (`fp_confident` 0.0), against 0.10 for `orb` and 0.15 for `phash` with `yolo_obb` (only ~20 false detections, so these shares are rough).
+- **The CPU baselines score the same as the GPU models** (`dinov3_cpu` matched exactly; `radio_cpu` was within 0.1 point), at 3.2× (`dinov3`) and 22× (`radio`) the time.
+- **`classical` is not usable on these scenes:** 9.8% recall, and it fires on 3.9% of the card-free frames. When it does find a card, the crop identifies better than `yolo_obb`'s (`orb` 71% vs. 58.5%), probably because it only finds clean, uncovered cards.
+- **Startup (warm process):** `yolo_obb` 0.26 s load + 1.11 s first frame. `radio` is the slowest identifier to load (1.34 s), then `sift` (0.94 s, its 500 MB index). `phash` loads in 12 ms. The `*_exhaustive` first calls are 11 s (`orb`) and 42 s (`sift`).
+- **Peak GPU memory:** `dinov3` 94 MiB, `radio` 396 MiB, `yolo_obb` 20 MiB, `yolo_obb + dinov3` 104 MiB.
+
+<a id="sec-7-7"></a>
+
+### 7.7 Cold startup and RAM (`04b_measure_startup.py`)
+
+`04a` deliberately hides the one-off costs (§7.5). `04b` measures them: every measurement is a new Python process that loads exactly one model, with nothing imported or set up ahead.
+
+```text
+python scripts/04b_measure_startup.py                                 # live identifiers + both detectors, 5 repeats
+python scripts/04b_measure_startup.py --models dinov3,dinov3_cpu --repeats 10
+python scripts/04b_measure_startup.py --between-runs "<command that empties the file cache>"
+```
+
+**Stages timed in each child** (GPU synced): `interpreter_ms` (process creation → script start, from `psutil`), `import_ms` (src + harness: torch, OpenCV, pandas), `device_init_ms` (GPU models: CUDA / MPS context), `db_ms` (identifiers: SQLite catalog), `load_ms` (the model's own imports, weights, index), `first_call_ms` (cold first inference), then `warm_median_ms` over `--warm-calls` more calls on the same input. `startup_ms` is script start → first result; `process_ms` adds the interpreter.
+
+**Memory:** resident RAM (`psutil`) before and after each stage and the process peak, plus GPU memory resident after load and its peak. `ram_model_mb` is what the model added on top of the shared imports.
+
+**Fairness:** repeats run in a new shuffled order each round. By default every model is first run once and thrown away, so all counted runs see the same **warm** disk cache. For truly cold reads, `--between-runs` runs a command before every child (Windows: RAMMap `-Ew`, needs admin; Linux: `drop_caches`; macOS: `purge`) and turns that priming off. The cache state is recorded in every row.
+
+**Output:** `startup_cold.csv` (one row per child), `startup_cold_summary.csv` (median, min and max per model; for `dinov3` / `radio`, the extra startup over the `*_cpu` twin, the time saved per card and `breakeven_cards`, the number of cards after which the GPU has paid for its slower start) and `startup_cold.json` (arguments, hardware, git commit).
+
+**Full run:** `startup_20261213_021713` (2026-12-13, right after the 04a run; git `3c2ee84`; the default 10 live models × 5 counted repeats, 60 children with the primes; warm file cache). Tables: `results/summary_tables/startup_20261213_021713/`; charts `startup_cold` and `memory_cold` in `results/figures/20261212_223630/`. Medians of 5; the min–max range is narrow (under 0.13 s for every model except `radio`, 0.21 s).
+
+| Model | Device | Imports | Device init | `load_ms` | First call | **Startup** (min–max) | RAM added by the model | Peak RAM | Peak GPU |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `classical` | CPU | 2.15 s | — | 1 ms | 39 ms | **2.19 s** (2.17–2.23) | 20 MB | 621 MB | — |
+| `phash` | CPU | 2.13 s | — | 16 ms | 202 ms | 2.35 s (2.35–2.38) | 24 MB | 616 MB | — |
+| `orb` | CPU | 2.14 s | — | 156 ms | 213 ms | 2.51 s (2.50–2.54) | 302 MB | 894 MB | — |
+| `ocr` | CPU | 2.16 s | — | 440 ms | 245 ms | 2.84 s (2.80–2.87) | 91 MB | 710 MB | — |
+| `sift` | CPU | 2.16 s | — | 558 ms | 166 ms | 2.90 s (2.85–2.98) | 1,152 MB | 1,774 MB | — |
+| `yolo_obb` | GPU | 2.15 s | 87 ms | 182 ms | 2.39 s | 4.82 s (4.79–4.83) | 1,084 MB | 1,794 MB | 41 MB |
+| `dinov3_cpu` | CPU | 2.14 s | — | 3.56 s | 40 ms | 5.76 s (5.75–5.80) | 293 MB | 885 MB | — |
+| `dinov3` | GPU | 2.16 s | 86 ms | 3.60 s | 196 ms | 6.04 s (6.01–6.07) | 591 MB | 1,299 MB | 94 MB |
+| `radio_cpu` | CPU | 2.14 s | — | 3.99 s | 240 ms | 6.39 s (6.38–6.42) | 700 MB | 1,596 MB | — |
+| `radio` | GPU | 2.14 s | 88 ms | 4.06 s | 157 ms | 6.46 s (6.43–6.64) | 885 MB | 1,714 MB | 396 MB |
+
+`Startup` is script start → first result; the interpreter adds another ~51 ms before that for every model (`process_ms`).
+
+**What it shows:**
+
+- **The shared imports dominate the fast models.** Every child spends ~2.15 s importing `src` and the harness (torch, OpenCV, pandas) before any model code runs. For `classical`, `phash` and `orb` that is 85–98% of the startup; the models themselves are ready in 0.04–0.37 s.
+- **The embeddings' cost is importing transformers, not the GPU.** `dinov3` and `dinov3_cpu` both spend ~3.6 s in `load_ms`, `radio` and `radio_cpu` ~4.0 s, mostly importing transformers (and RADIO's remote code); the CPU and GPU variants differ by under 0.1 s here.
+- **CUDA context setup is cheap (~87 ms); the GPU's real cost is the first call.** `yolo_obb`'s first frame takes 2.39 s against 13 ms warm in the same child, which makes it the slowest-starting detector by far. `dinov3`'s first call is 196 ms on the GPU vs. 40 ms on the CPU.
+- **When the GPU pays for its slower start** (`breakeven_cards`): `dinov3` starts 0.29 s later than `dinov3_cpu` and saves 24.3 ms per card, so it is ahead after **12 cards** (2–3 frames of a 5-card table). `radio` starts only 65 ms later than `radio_cpu` and saves 247 ms per card: ahead after the **first card**. On a GPU machine the GPU path is always the right live choice.
+- **RAM:** every process starts at ~600 MB after the shared imports. `sift` adds the most (1.15 GB: its keypoint index is unpickled in full), then `yolo_obb` (1.08 GB, Ultralytics plus the CUDA libraries), `radio` (0.89 GB) and `orb` (0.30 GB). The GPU path costs RAM too: `dinov3` adds 591 MB vs. 293 MB on the CPU. GPU memory is small for every model; `radio` peaks highest at 396 MB.
+- **Warm latency here is not the benchmark's.** The 20 warm calls each child makes run on a single input right after a cold start, so CPU feature matchers read slower than in `04a` (`orb` 106 vs. 29 ms, `sift` 158 vs. 95 ms) while the GPU models agree (`dinov3` 11.4 ms in both). Use `04a` (§7.6) for steady-state latency and `04b` for startup and RAM.
+
+The file cache was warm (primed) for every counted run, so these are the startups of a second launch. A run with the cache emptied between children (`--between-runs`, RAMMap needs admin) is still to do (§9).
+
+---
+
+<a id="sec-8"></a>
+
+## 8. Live use (`03b_live_sandbox.py`)
+
+```text
+python scripts/03b_live_sandbox.py --mode full                                # yolo_obb + every identifier side by side (§8.1)
+python scripts/03b_live_sandbox.py --mode identifier                          # every identifier side by side
+python scripts/03b_live_sandbox.py --mode detector                            # yolo_obb
+python scripts/03b_live_sandbox.py --mode detector   --detector classical
+python scripts/03b_live_sandbox.py --mode identifier --identifier dinov3       # one identifier
+python scripts/03b_live_sandbox.py --mode identifier --identifier dinov3_cpu   # same, forced onto the CPU
+python scripts/03b_live_sandbox.py --mode full       --detector classical --identifier orb
+python scripts/03b_live_sandbox.py --mode full       --image tests/images
+```
+
+**Modes:**
+
+- `detector` outlines each card and shows a strip of its rectified crops.
+- `identifier` identifies whatever is inside the yellow on-screen guide. A second window shows the crop (with the OCR title box for `ocr`) and a panel with the latest pass time, the OCR text, and the top-k names, ids and scores. Top-1 is green when confident and orange otherwise.
+- `full` labels each detected card with its Top-1 name and score, and shows detector and last-pass timing.
+
+**How it runs:**
+
+- A `FrameGrabber` thread keeps only the newest camera frame, so lag doesn't build up.
+- The camera uses MJPG at 30 fps. On Windows/DirectShow, MJPG must be requested *after* the resolution, or the camera falls back to YUY2 at ~2 fps.
+- Identification runs in a separate process (`BackgroundIdentifier`); OCR is limited to half the cores. A new pass starts at most every 0.2 s, and only after the last one finishes. `dinov3` / `radio` use the GPU from that process too: it imports `src` first, so it gets the same device choice and MPS fallback.
+- In `full` mode, labels follow the nearest card within 150 px between passes.
+
+| Identifier | One pass over 5 cards | Label refresh with 5 cards |
+| --- | --- | --- |
+| `phash` | ~6 ms | every 0.2 s (the interval cap) |
+| `dinov3` / `radio` (GPU) | ~60 ms | every 0.2 s (the interval cap), plus a few seconds at start-up |
+| `dinov3_cpu` | ~190 ms | ~every 0.2–0.25 s (plus ~5 s at start-up) |
+| `orb` | ~190 ms | ~every 0.2–0.3 s |
+| `sift` | ~600 ms | ~every 0.6 s |
+| `ocr` | ~700 ms | ~every 0.7 s |
+| `radio_cpu` | ~1.9 s | ~every 2 s |
+| `*_exhaustive` | 40 s – 2 min | not usable live |
+
+**Card size matters most.** Keep each card at least ~300 px tall in a 1080p frame (about a quarter of the frame height). Below ~220 px, OCR loses the version line and pHash becomes sensitive to the detector's crop edges.
+
+<a id="sec-8-1"></a>
+
+### 8.1 Comparing identifiers live (the default)
+
+Without `--identifier`, the sandbox loads every identifier except the `*_exhaustive` baselines, whose passes take 40 s to 2 min: `ocr`, `phash`, `sift`, `orb`, `dinov3`, `radio`, `dinov3_cpu` and `radio_cpu`. It runs them all on the same crops, so you can see what each one reads and how long it takes on real camera footage.
+
+**What it shows:**
+
+- `identifier` mode: next to the crop, a table with one row per identifier: its latest pass time (ms) and its Top-1 name and score, green when confident and orange with "?" when not. Below the table are an **agreement** line (the most common Top-1 and how many identifiers voted for it, green when it is a majority) and the raw OCR text. The crop shows the OCR title box, because `ocr` is in the set.
+- `full` mode: the camera view numbers each detected card. A second window has one row per identifier, a `ms/pass` column (one pass over every card), one column per card number, and an agreement row per card.
+- With `--image`, each identifier runs in turn on every image, and its result and time are also printed to the console.
+
+**How it runs:**
+
+- All identifiers share the one background process and **take turns**: each pass runs one identifier over the newest crop(s). No two identifiers run at once, so each one's time is measured without the others competing for the CPU or GPU, and the numbers are comparable to §7.3. The time is measured inside the worker around the `identify()` calls only, so it leaves out the cost of moving crops between processes.
+- The pass-start cap is divided by the number of identifiers (0.2 s ÷ 8 = 25 ms), so in practice the next pass starts as soon as the previous one finishes. Each identifier's labels refresh **once per full rotation**: about the sum of all eight pass times. That is ~0.7 s with one card and ~3.7 s with five, because `radio_cpu` alone takes ~1.9 s for five cards.
+- Each identifier's **first** reading includes its warm-up: in one run, `dinov3` read 252 ms the first time and 19 ms after that, and `ocr` read 394 ms, then 74 ms. Wait one rotation before you read the times.
+- If an identifier fails to load (for example, its index is missing) or fails during a pass, it is dropped from the rotation and its row reads "unavailable (see console)". The others keep running. With a single `--identifier`, a failure still exits, as before.
+- Start-up loads all eight models and indices (several seconds; ~0.7 GB of index files plus ~0.5 GB of models, and the `_cpu` variants reuse the same files). Rows read "waiting for first pass" until each identifier has run once.
+
+Use it to spot which identifiers disagree on real footage, and to see the GPU and CPU timings side by side. It is not a benchmark: there is no ground truth, and the times are single passes rather than medians. Scored comparisons belong in `04a_run_benchmark.py` (§7.5).
+
+---
+
+<a id="sec-9"></a>
+
+## 9. Not done yet
+
+- Closing the gap between crop accuracy and pipeline accuracy (§7.6): `orb` gets 94.5% Top-1 on the 03c crops but only 58.5% on the cards `yolo_obb` finds in scenes, even with detector recall at 99.6%. Next step: look at the crops the detector produces (masking of overlapping cards, rectification, covered cards).
+- Orientation: `phash` / `dinov3` (and `radio`) score 0% / 27% on upside-down crops (§7.6). Try both the crop and its 180° turn and keep the better match, or decide the card's up direction before identifying.
+- Printing tie-breaks for `sift` / `orb` and a re-check of the embeddings' top five (§7.6): most remaining crop misses are a reprint or look-alike ranked first, not a card missing from the shortlist.
+- A `04b_measure_startup.py` run with the file cache emptied between children (§7.7); the full warm-cache run is done.
+
+Optional, out of scope for now:
+
+- `03a_capture_video.py` (empty) and real captures with ground truth. `data/eval_captures/` is empty, so nothing has been measured on real footage yet.
+- Confidence on cards missing from the catalog (an unknown card should not come back confident).
+- Running the test suite and the GPU timings on the Apple Silicon MacBook (MPS). The MPS path is covered by tests with faked backends, but not yet on real hardware.
+
+Dropped: batching every card in a frame into one `dinov3` / `radio` forward pass.
+````
+
+### `FOLDER_STRUCTURE.md`
+
+````markdown
+# Visionborn Project Directory Structure
+
+```text
+Visionborn/
+├── configs/                  # YAML run parameters (loaded by src/utils/config.py)
+│   ├── paths.yaml            # DB, images, indices, model weights & results paths
+│   ├── camera.yaml           # Rectification size, OCR regions & USB / iPhone 16 capture settings
+│   ├── benchmark.yaml        # Runtime, detector & identifier hyperparameters + corruption sweeps
+│   ├── corruption.yaml       # Corruptions shared by 02b scenes & 03c crops (covering, sleeves, glare, lighting, camera)
+│   ├── generate.yaml         # Synthetic dataset sizes, seeds & scene composition (02b scenes, 03c crops)
+│   └── train.yaml            # 02c YOLO-OBB training: epochs, patience, batch, workers & augmentation
+│
+├── data/                     # Datasets & lookup artifacts (git-ignored except allCards.json & backgrounds/)
+│   ├── allCards.json         # Raw LorcanaJSON card catalog (source for DB, tracked)
+│   ├── images/               # Reference card scans, one folder per set (set1/, promo1/, ...)
+│   ├── lorcana_cards.db      # SQLite 3 `cards` table (id, simple_name, image_path)
+│   ├── indices/              # Precomputed lookup indices (scripts/02a_build_indices.py)
+│   │   ├── phash_table.npz   # Card ids + 64-bit pHash bits + hash_size
+│   │   ├── sift.pkl          # Per-card SIFT keypoints & descriptors (RANSAC verification)
+│   │   ├── sift.faiss        # Global IVF index of all SIFT descriptors (shortlist voting)
+│   │   ├── sift.ids.npy      # Card id for each row of sift.faiss
+│   │   ├── orb.pkl           # Per-card ORB keypoints & descriptors (RANSAC verification)
+│   │   ├── orb.faiss         # Global binary IVF index of all ORB descriptors
+│   │   ├── orb.ids.npy       # Card id for each row of orb.faiss
+│   │   ├── dinov3.faiss      # L2-normalized 384-d DINOv3 embeddings (exact inner product)
+│   │   ├── dinov3.ids.npy    # Card id for each row of dinov3.faiss
+│   │   ├── dinov3.meta.json  # Model, input size & embedding dim the index was built with
+│   │   ├── radio.faiss       # L2-normalized 2304-d RADIO embeddings (exact inner product)
+│   │   ├── radio.ids.npy     # Card id for each row of radio.faiss
+│   │   └── radio.meta.json   # Model, input size & embedding dim the index was built with
+│   ├── backgrounds/          # Optional card-free table / playmat photos for 02b's scenes
+│   ├── generated_images/     # Synthetic datasets
+│   │   ├── yolo_obb_dataset/ # 02b: train/, val/ & test/ (images + OBB labels), lorcana_obb.yaml, preview/
+│   │   └── corrupted_cards/  # 03c: corrupted card crops + labels.csv, for identifier tests
+│   └── eval_captures/        # Ground-truth tabletop video feeds (empty so far)
+│       ├── usb_webcam_1080p/ # Recordings + ground-truth JSONs
+│       └── iphone_16/        # Recordings + ground-truth JSONs
+│
+├── models/                   # Local model weights (git-ignored except the .onnx & .pt files)
+│   ├── best.pt               # Lorcana YOLO26 OBB detector from 02c (paths.yaml yolo_obb_weights)
+│   ├── det.onnx              # RapidOCR text detection model
+│   ├── cls.onnx              # RapidOCR text angle classification model
+│   ├── rec.onnx              # RapidOCR text recognition model
+│   ├── dinov3/               # DINOv3 ViT-S/16 trading-card embedder (HF transformers, 384-d)
+│   └── radio/                # NVlabs RADIOv2.5-B checkpoint + its remote-code modules
+│
+├── scripts/                  # CLI entry points (run in order)
+│   ├── 01_ingest_catalog.py  # Parse allCards.json -> SQLite DB & download images/
+│   ├── 02a_build_indices.py  # Precompute pHash, SIFT, ORB, DINOv3 & RADIO indices
+│   ├── 02b_generate_detector_scenes.py # Synthetic Lorcana scenes -> YOLO-OBB train/val/test dataset
+│   ├── 02c_train_yolo_obb.py # Train YOLO26 OBB on that dataset -> models/best.pt
+│   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips + ground truth (empty, optional)
+│   ├── 03b_live_sandbox.py   # Live camera / still-image debugger for detectors & identifiers
+│   ├── 03c_generate_corrupted_cards.py  # Corrupted card crops for identifier-only tests
+│   ├── 04a_run_benchmark.py  # Benchmark identifiers (+ sweeps) and detector x identifier pipelines: startup, latency, accuracy, per-corruption Top-1
+│   ├── 04b_measure_startup.py # Cold startup & RAM per model, each in a fresh process, repeated (CPU vs. GPU)
+│   └── 05_generate_plots.py  # Charts from 04a & 04b: accuracy (Top-1/5), latency, sweeps, start-up, memory
+│
+├── src/                      # Core modular Python package
+│   ├── __init__.py           # Sets the MPS fallback & fixes the macOS OpenMP clash before torch loads
+│   ├── _openmp.py            # macOS only: make faiss-cpu share torch's libomp
+│   ├── utils/
+│   │   ├── __init__.py
+│   │   ├── config.py         # Loads configs/*.yaml & resolves paths.yaml entries
+│   │   ├── device.py         # Auto-select CUDA vs. MPS/CPU
+│   │   ├── db.py             # Read-only, in-memory SQLite catalog (id / name -> CardRecord)
+│   │   ├── timer.py          # StageTimer: per-stage latency (ms) with GPU sync, median / p95 / fps
+│   │   └── corruptions.py    # Corruptor: seeded camera damage for 02b / 03c & benchmark sweeps
+│   │
+│   ├── detection/            # Stage 1: Detection & rectification
+│   │   ├── __init__.py
+│   │   ├── base.py           # BaseDetector interface + shared corner ordering & perspective warp
+│   │   ├── classical.py      # CLAHE -> Canny -> Contour filter -> Perspective warp
+│   │   ├── occlusion.py      # Mask the top card out of the crop of a card it overlaps
+│   │   └── yolo_obb.py       # YOLO-OBB inference + angle unskewing
+│   │
+│   ├── identification/       # Stage 2: Extraction & retrieval
+│   │   ├── __init__.py
+│   │   ├── base.py           # BaseIdentifier interface returning ranked Top-k IDs + scores
+│   │   ├── ocr.py            # Name-banner crop -> RapidOCR -> Levenshtein (RapidFuzz) ranking
+│   │   ├── phash.py          # DCT perceptual hash -> Hamming distance search
+│   │   ├── features.py       # SIFT/ORB -> FAISS vote shortlist -> Ratio test -> RANSAC
+│   │   └── foundation.py     # DINOv3 & NVlabs RADIO embeddings -> FAISS cosine search
+│   │
+│   └── evaluation/           # Benchmark harness & metrics
+│       ├── __init__.py
+│       ├── harness.py        # Loads 03c crops / 02b scenes, runs pipelines, logs raw rows; module builders
+│       └── metrics.py        # Top-1/5 (id & name), confidence calibration, detector IoU / precision / recall, latency & GPU memory
+│
+├── tests/                    # Pytest unit tests (Section 6.3.4)
+│   ├── images/               # Sample tabletop photos (test_1-3.jpg)
+│   ├── conftest.py           # Imports src first so the MPS fallback is set before torch loads
+│   ├── test_db.py            # Verify CardDatabase loading, lookups & read-only access
+│   ├── test_device.py        # Verify CUDA -> MPS -> CPU selection, sync, cache clearing & hardware info
+│   ├── test_homography.py    # Verify corner ordering & 4-point perspective unskewing
+│   ├── test_classical.py     # Verify the classical contour detector on synthetic frames (no data needed)
+│   ├── test_occlusion.py     # Verify which of two overlapping cards is on top & how the lower one is masked
+│   ├── test_ocr_crops.py     # Verify title crop alignment per set & OCR accuracy
+│   ├── test_ocr_text.py      # Verify OCR name cleaning, edit distance & ranking (RapidOCR stubbed)
+│   ├── test_indices.py       # Verify Stage 2 indices align 1-to-1 with SQLite ids & fail cleanly when missing
+│   ├── test_corruptions.py   # Verify synthetic degradation transforms
+│   ├── test_synthetic.py     # Verify 02b's synthetic scenes & their OBB labels
+│   ├── test_yolo_detector.py # Score yolo_obb on 02b's held-out test scenes (precision, recall, IoU)
+│   ├── test_evaluation.py    # Verify StageTimer, metrics & harness rows with stand-in models
+│   ├── test_phash.py         # pHash on the real index: 12 reference scans, scores, small & grayscale crops
+│   ├── test_features.py      # SIFT / ORB on the real indices: Top-1, inliers, small & blank crops, exhaustive vs. shortlist
+│   └── test_foundation.py    # DINOv3 / RADIO on the real weights: Top-1, cosine scores, batching, GPU vs. CPU
+│
+├── results/                  # Logged outputs (raw_logs/ & detector_runs/ git-ignored; the rest tracked)
+│   ├── raw_logs/             # 04a / 04b raw per-card, per-frame & per-process rows, one folder per run
+│   ├── summary_tables/       # 04a / 04b summary CSVs (Section 7.5), one folder per run
+│   ├── figures/              # 05's charts, one folder per benchmark run
+│   ├── detector_runs/        # YOLO-OBB training runs from 02c + cached pretrained checkpoint
+│   └── test_ocr_crops/       # name_crops.png montage saved by test_ocr_crops.py
+│
+├── .gitignore                # Excludes .venv, caches, *.db, data/ (but allCards.json & backgrounds/),
+│                             # models/ (but *.onnx & *.pt), bulky results
+├── BREAKDOWN.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
+├── FOLDER_STRUCTURE.md       # This file
+├── FULL_PROJECT.md           # Every tracked text file in one document (generated from `git ls-files`)
+├── PROJECT_DIAGRAM.png       # First architecture diagram (out of date)
+├── PROJECT_DIAGRAM_2.png     # Current architecture diagram
+├── PROMPT_BENCHMARK.md       # Steps for a full benchmark run + doc refresh
+├── SUMMARY.md                # Key results of the latest benchmark run
+├── PLAN.md                   # Personal planning notes (git-ignored)
+├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev group,
+│                             # uv CUDA torch index (Windows), pytest & ruff config
+├── uv.lock                   # Exact versions for every platform (commit it; `uv sync` installs from it)
+└── README.md                 # Project description & uv setup
+```
+````
+
+### `PROMPT_BENCHMARK.md`
+
+```markdown
+# Benchmark run prompt
+
+Run the Visionborn benchmark in order. Don't stop to ask unless something fails.
+
+1. Run `uv run python scripts/04a_run_benchmark.py` in the background and wait for it to finish (about 4 h).
+2. Then run `uv run python scripts/04b_measure_startup.py` (about 15 min). Don't run it at the same time as 04a.
+3. Then run `uv run python scripts/05_generate_plots.py`.
+4. Write a brief summary of the key results to `SUMMARY.md` in the repo root: identifiers.csv, pipelines.csv, exhaustive.csv, startup_cold_summary.csv, the run names and folders, and anything that failed. Keep tool calls and chat output short; the details go in `SUMMARY.md`.
+5. Update the docs with the new results and the current code:
+   - `BREAKDOWN.md`: replace the 2026-12-08 run's numbers with the new run's, fill in §7.7 (cold startup and RAM) from 04b, and add the new findings (exhaustive vs shortlist, shortlist recall, Top-5, error bars). Edit only the sections that change.
+   - `FOLDER_STRUCTURE.md`: make it match the files in the repo.
+   - `FULL_PROJECT.md`: regenerate it with a script from the git-tracked files (`git ls-files`), in the same format as now: a folder tree in a code block, then one `### \`path\`` section per file with a language-tagged code block. Skip binary files, `uv.lock` and `FULL_PROJECT.md` itself. Don't read the files into the conversation; the script writes the file directly.
+6. Draw a new project diagram, `PROJECT_DIAGRAM_2.png` in the repo root, in the style of the existing `PROJECT_DIAGRAM.png`. Do not overwrite or change `PROJECT_DIAGRAM.png`. Open it once at the start and match its look (colours, spacing, fonts, arrow style); it's out of date, so take the boxes and arrows from the lists below, not from the image.
+   - Use matplotlib (Graphviz isn't installed; don't install anything). Put the drawing script in the session scratchpad, not the repo.
+   - Style, as in the original: pale lavender background; rounded, softly shaded groups, each with a small uppercase spaced-out label in its top-left corner; inside them, white rounded boxes with a bold module name on the first line and its file name in monospace underneath; thin purple elbow (right-angle) arrows with short monospace labels; a round "Webcam Player" node at the top.
+   - Groups and boxes, from the current code (check `FOLDER_STRUCTURE.md`):
+     - Data preparation (pink): `01_ingest_catalog.py`, `02a_build_indices.py`, `02b_generate_detector_scenes.py`, `02c_train_yolo_obb.py`, `03c_generate_corrupted_cards.py`, and `03a_capture_video.py` as a dashed, grayed "planned" box (the file is empty for now).
+     - Stage 1 detection (blue): `classical.py`, `yolo_obb.py`, `occlusion.py`, the detector contract `base.py`.
+     - Stage 2 identification (peach): `phash.py`, `ocr.py`, `foundation.py`, `features.py`, the identifier contract `base.py`.
+     - Evaluation benchmark (green): `03b_live_sandbox.py`, `04a_run_benchmark.py`, `04b_measure_startup.py`, `05_generate_plots.py`, `harness.py`, `metrics.py`.
+     - Shared runtime (lavender): `timer.py`, `corruptions.py`, `db.py`, `device.py`, `config.py`.
+   - Arrows, labelled with what happens: the player plays with the webcam into 03b; 03b and 04a use the harness; the harness runs the detectors and identifiers; 04a scores with metrics; 05 draws charts from 04a's and 04b's tables; 04b measures each model's cold start; detectors and identifiers implement their contract; 01 creates the catalog, 02a builds indices, 02b generates scenes, 02c trains YOLO-OBB on them, 03c degrades crops, 03a (planned, dashed arrow) records real evaluation clips; modules use the catalog, device selection and config.
+   - Keep it readable: place the groups so arrows cross as little as possible, and leave space for labels. Render it at about 300 dpi, look at it once, fix overlapping text or arrows, and stop after at most two rounds of fixes.
+```
 
 ### `pyproject.toml`
 
@@ -123,13 +1439,14 @@ dependencies = [
     "pandas>=2.3.3",
     "scipy>=1.16.1",
     "matplotlib>=3.10.5",
-    "seaborn>=0.13.2",
+    "psutil>=7.2.2",
 ]
 
 # Installed by `uv sync` by default; skip with `uv sync --no-dev`
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
+    "ruff>=0.17.7",
 ]
 
 # Windows: CUDA torch builds. torch 2.15 is only published for cu132 (cu126/cu130 stop at
@@ -151,7 +1468,51 @@ include = ["src*"]
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-v"
+
+# `uv run ruff check` (dev group). Bugs and dead code only, not house style: lines may run past
+# 100 where splitting would hurt, and typing.Dict / List are still accepted alongside dict / list.
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+extend-exclude = ["models/radio"]  # NVlabs' remote-code modules, shipped as downloaded
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B"]
+# E501 long lines; E731 lambdas in tests; E741 `l` is the LAB lightness channel;
+# B905 zip(strict=) everywhere would be churn, not a fix
+ignore = ["E501", "E731", "E741", "B905"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]
 ```
+
+### `README.md`
+
+````markdown
+# Visionborn
+
+Visionborn is a Computer Vision assisted tool for identifying Lorcana cards during webcam gameplay.
+
+## Setup
+
+Requires [uv](https://docs.astral.sh/uv/) (Windows: `winget install astral-sh.uv`, macOS: `brew install uv`).
+
+```sh
+uv python install 3.14   # only if Python 3.14 isn't installed yet
+uv sync                  # creates .venv and installs everything from uv.lock (incl. pytest, ruff)
+```
+
+The same command works on both machines:
+
+- **Windows + NVIDIA:** torch/torchvision come from the PyTorch `cu132` index (set in `pyproject.toml` under `[tool.uv.sources]`).
+- **macOS (Apple Silicon):** torch comes from PyPI, which includes MPS acceleration.
+
+Check the GPU build with `uv run python -c "import torch; print(torch.cuda.is_available())"`.
+
+Run things with `uv run` (e.g. `uv run python scripts/02a_build_indices.py`, `uv run pytest`) or activate `.venv` as usual. Add dependencies with `uv add <package>` rather than `pip install`, since `uv sync` removes packages that aren't in `pyproject.toml`.
+
+Lint with `uv run ruff check .` (`--fix` for import order and unused imports). The rules live in `pyproject.toml` under `[tool.ruff]`; in files that must import `src` before anything else, a `# isort: split` line keeps it there.
+````
 
 ### `configs/benchmark.yaml`
 
@@ -163,6 +1524,10 @@ runtime:
   warmup_frames: 50                # Untimed frames to warm GPU caches before logging ms
   top_k: [1, 5]                    # Metrics evaluated at Top-1 and Top-5
 
+# Scoring of the detector + identifier pipelines (04a's pipelines.csv)
+evaluation:
+  card_height_bands_px: [150, 190, 300]  # band edges for accuracy by card height in the frame: <150, 150-190, 190-300, 300+
+
 # Detection hyperparameters
 detectors:
   mask_overlaps: true             # Fill the parts of a card's crop that another detected card lies on top of
@@ -173,7 +1538,7 @@ detectors:
     aspect_ratio_tolerance: 0.15
   yolo_obb:
     conf_threshold: 0.50
-    iou_threshold: 0.45
+    iou_threshold: 0.70
     imgsz: 640
 
 # Identification hyperparameters
@@ -407,6 +1772,100 @@ yolo_obb:
     degrees: 15.0      # random rotation, +/- degrees
     scale: 0.25        # random zoom, +/- fraction
     hsv_v: 0.25        # random brightness, +/- fraction
+```
+
+### `results/summary_tables/20261208_160447/corruptions.csv`
+
+```csv
+identifier,corruption,n_with,n_without,top1_with,top1_without,raw_diff,adjusted_effect,odds_ratio,name_top1_with,name_top1_without
+dinov3,(none),30,,1.0,,,,,1.0,
+dinov3,blur,784,1216,0.8992346938775511,0.8832236842105263,0.016011009667024734,0.01722938972490532,1.2028916624101764,0.9630102040816326,0.96875
+dinov3,glare,886,1114,0.8758465011286681,0.900359066427289,-0.024512565298620892,-0.02434601481718326,0.7749798936629801,0.9582392776523702,0.9730700179533214
+dinov3,jpeg,1173,827,0.8840579710144928,0.8972188633615478,-0.013160892347054975,-0.010713964524680715,0.8922325254118948,0.9633418584825234,0.9709794437726723
+dinov3,low_resolution,721,1279,0.8793342579750347,0.8952306489444879,-0.015896390969453167,-0.01730794856196755,0.8356036777119916,0.970873786407767,0.9640344018764659
+dinov3,motion_blur,311,1689,0.8778135048231511,0.8916518650088809,-0.013838360185729814,-0.017866803705149755,0.8348884433278843,0.9678456591639871,0.9662522202486679
+dinov3,occlusion_black,302,1698,0.8178807947019867,0.9022379269729093,-0.08435713227092256,-0.12008740975600647,0.3671204815663807,0.9172185430463576,0.9752650176678446
+dinov3,occlusion_solid,315,1685,0.8031746031746032,0.9056379821958457,-0.10246337902124247,-0.14064007033089718,0.3193995453916351,0.8666666666666667,0.9851632047477745
+dinov3,shadow,477,1523,0.8616352201257862,0.8982271831910703,-0.03659196306528412,-0.0371346154974498,0.6929632214384862,0.9517819706498952,0.9711096520026264
+dinov3,sleeve,776,1224,0.8917525773195877,0.8880718954248366,0.0036806818947511255,0.0051158574799741495,1.055767759073393,0.9677835051546392,0.9656862745098039
+dinov3,tilt,613,1387,0.8792822185970636,0.8940158615717375,-0.014733642974673944,-0.018756407835670244,0.82457170271477,0.9543230016313213,0.9718817591925017
+dinov3_cpu,(none),30,,1.0,,,,,1.0,
+dinov3_cpu,blur,784,1216,0.8992346938775511,0.8832236842105263,0.016011009667024734,0.01722938972490532,1.2028916624101764,0.9630102040816326,0.96875
+dinov3_cpu,glare,886,1114,0.8758465011286681,0.900359066427289,-0.024512565298620892,-0.02434601481718326,0.7749798936629801,0.9582392776523702,0.9730700179533214
+dinov3_cpu,jpeg,1173,827,0.8840579710144928,0.8972188633615478,-0.013160892347054975,-0.010713964524680715,0.8922325254118948,0.9633418584825234,0.9709794437726723
+dinov3_cpu,low_resolution,721,1279,0.8793342579750347,0.8952306489444879,-0.015896390969453167,-0.01730794856196755,0.8356036777119916,0.970873786407767,0.9640344018764659
+dinov3_cpu,motion_blur,311,1689,0.8778135048231511,0.8916518650088809,-0.013838360185729814,-0.017866803705149755,0.8348884433278843,0.9678456591639871,0.9662522202486679
+dinov3_cpu,occlusion_black,302,1698,0.8178807947019867,0.9022379269729093,-0.08435713227092256,-0.12008740975600647,0.3671204815663807,0.9172185430463576,0.9752650176678446
+dinov3_cpu,occlusion_solid,315,1685,0.8031746031746032,0.9056379821958457,-0.10246337902124247,-0.14064007033089718,0.3193995453916351,0.8666666666666667,0.9851632047477745
+dinov3_cpu,shadow,477,1523,0.8616352201257862,0.8982271831910703,-0.03659196306528412,-0.0371346154974498,0.6929632214384862,0.9517819706498952,0.9711096520026264
+dinov3_cpu,sleeve,776,1224,0.8917525773195877,0.8880718954248366,0.0036806818947511255,0.0051158574799741495,1.055767759073393,0.9677835051546392,0.9656862745098039
+dinov3_cpu,tilt,613,1387,0.8792822185970636,0.8940158615717375,-0.014733642974673944,-0.018756407835670244,0.82457170271477,0.9543230016313213,0.9718817591925017
+ocr,(none),30,,0.8,,,,,0.9333333333333333,
+ocr,blur,784,1216,0.5727040816326531,0.6307565789473685,-0.0580524973147154,-0.05862661862200449,0.7717472705974875,0.7181122448979592,0.7796052631578947
+ocr,glare,886,1114,0.6027088036117382,0.6122082585278277,-0.0094994549160895,-0.007925066487449298,0.96534756563711,0.7471783295711061,0.7621184919210053
+ocr,jpeg,1173,827,0.5959079283887468,0.6251511487303507,-0.02924322034160387,-0.027676689299697486,0.8838908814720254,0.7468030690537084,0.7678355501813785
+ocr,low_resolution,721,1279,0.5492371705963939,0.6411258795934324,-0.09188870899703849,-0.0996728981360744,0.6460325370046298,0.6685159500693482,0.8045347928068803
+ocr,motion_blur,311,1689,0.43086816720257237,0.640615748963884,-0.20974758176131159,-0.2145040954051525,0.40339715607966425,0.5048231511254019,0.8016577856719953
+ocr,occlusion_black,302,1698,0.5132450331125827,0.6248527679623086,-0.11160773484972586,-0.13772322819739763,0.55247639450213,0.5993377483443708,0.7832744405182568
+ocr,occlusion_solid,315,1685,0.5015873015873016,0.627893175074184,-0.12630587348688238,-0.15862700536916913,0.5059205242924564,0.5968253968253968,0.7851632047477745
+ocr,shadow,477,1523,0.59958071278826,0.6106369008535785,-0.011056188065318495,-0.014139228959564867,0.9391829043702641,0.7421383647798742,0.7596848325673013
+ocr,sleeve,776,1224,0.6069587628865979,0.6086601307189542,-0.0017013678323563042,7.492269427668498e-05,1.0003336215783891,0.7538659793814433,0.7565359477124183
+ocr,tilt,613,1387,0.601957585644372,0.6106705118961788,-0.008712926251806863,-0.01588145144313914,0.9319095377943465,0.734094616639478,0.7649603460706561
+orb,(none),30,,1.0,,,,,1.0,
+orb,blur,784,1216,0.9528061224489796,0.9391447368421053,0.013661385606874243,0.013336242639202113,1.3014366633345664,0.9961734693877551,0.9925986842105263
+orb,glare,886,1114,0.9413092550790068,0.9470377019748654,-0.005728446895858608,-0.00554608423829667,0.8994605773777284,0.989841986455982,0.9973070017953322
+orb,jpeg,1173,827,0.9369138959931799,0.9552599758162031,-0.018346079823023276,-0.01799879766096755,0.6993927508797755,0.9931798806479113,0.9951632406287787
+orb,low_resolution,721,1279,0.9389736477115118,0.947615324472244,-0.008641676760732131,-0.00850244074519645,0.8519406514657109,0.9930651872399445,0.9945269741985927
+orb,motion_blur,311,1689,0.9581993569131833,0.9419775014801658,0.016221855433017462,0.015815252620369157,1.4008270950263002,0.9871382636655949,0.9952634695085849
+orb,occlusion_black,302,1698,0.9337748344370861,0.9464075382803298,-0.012632703843243664,-0.017074719356605983,0.7414687951467491,0.9768211920529801,0.997055359246172
+orb,occlusion_solid,315,1685,0.9301587301587302,0.9471810089020771,-0.01702227874334694,-0.020783238917107795,0.6986592693493042,0.9841269841269841,0.9958456973293769
+orb,shadow,477,1523,0.9308176100628931,0.9487852921864741,-0.01796768212358102,-0.017027730672499842,0.7364701824422961,0.9958071278825996,0.9934340118187788
+orb,sleeve,776,1224,0.9432989690721649,0.9452614379084967,-0.0019624688363317766,-0.001709753842070718,0.9678150130603412,0.9896907216494846,0.9967320261437909
+orb,tilt,613,1387,0.9445350734094616,0.9444844989185291,5.057449093248678e-05,-0.0013191458069047148,0.9751053365829466,0.9902120717781403,0.9956741167988464
+phash,(none),30,,0.8666666666666667,,,,,0.9,
+phash,blur,784,1216,0.5918367346938775,0.5896381578947368,0.0021985767991407057,0.014724643414817514,1.0906015598726526,0.639030612244898,0.631578947368421
+phash,glare,886,1114,0.5214446952595937,0.6454219030520646,-0.1239772077924709,-0.12054274370717757,0.496416869418109,0.5609480812641083,0.6929982046678635
+phash,jpeg,1173,827,0.587382779198636,0.5949214026602176,-0.007538623461581628,0.006723838578726011,1.0402850417267422,0.6308610400682012,0.6396614268440145
+phash,low_resolution,721,1279,0.5936199722607489,0.5887412040656763,0.0048787681950726025,-0.00395426270977337,0.9770429006693985,0.6421636615811374,0.6301798279906177
+phash,motion_blur,311,1689,0.5916398713826366,0.5902901124925992,0.0013497588900374113,-0.008408584761848982,0.9519352786275923,0.6302250803858521,0.635287152161042
+phash,occlusion_black,302,1698,0.17880794701986755,0.6637220259128387,-0.4849140788929711,-0.5216777281107029,0.06259232835943482,0.17880794701986755,0.715547703180212
+phash,occlusion_solid,315,1685,0.23492063492063492,0.656973293768546,-0.42205265884791104,-0.47454787852073244,0.08510637419540164,0.25396825396825395,0.7056379821958457
+phash,shadow,477,1523,0.5073375262054507,0.6165462902166776,-0.10920876401122692,-0.10843701544891347,0.5394536308985343,0.549266247379455,0.6611950098489823
+phash,sleeve,776,1224,0.5798969072164949,0.5972222222222222,-0.017325315005727315,-0.009999755201765777,0.9430110597439506,0.6288659793814433,0.6380718954248366
+phash,tilt,613,1387,0.5905383360522023,0.5904830569574622,5.5279094740123824e-05,-0.0040773001356607585,0.976344882594024,0.636215334420881,0.6337418889689979
+radio,(none),30,,0.9333333333333333,,,,,1.0,
+radio,blur,784,1216,0.8443877551020408,0.8585526315789473,-0.014164876476906563,-0.012765237162046366,0.9013760417031763,0.9591836734693877,0.9498355263157895
+radio,glare,886,1114,0.8555304740406321,0.8509874326750448,0.004543041365587253,0.0049424009584268114,1.0413926598690495,0.95372460496614,0.9533213644524237
+radio,jpeg,1173,827,0.8388746803069054,0.8730350665054414,-0.03416038619853601,-0.032026769567479775,0.7657551973708591,0.9403239556692242,0.9721886336154776
+radio,low_resolution,721,1279,0.8460471567267683,0.8569194683346364,-0.010872311607868057,-0.014775927409885663,0.8871570925622289,0.9431345353675451,0.9593432369038312
+radio,motion_blur,311,1689,0.8520900321543409,0.8531675547661338,-0.001077522611792947,-0.0041877016113688265,0.9665284513918976,0.932475884244373,0.9573712255772646
+radio,occlusion_black,302,1698,0.7947019867549668,0.8633686690223793,-0.06866668226741246,-0.10038585621572085,0.49418875937331047,0.8807947019867549,0.9664310954063604
+radio,occlusion_solid,315,1685,0.7555555555555555,0.8712166172106824,-0.1156610616551269,-0.14145905611811554,0.38859298124669883,0.8380952380952381,0.9750741839762611
+radio,shadow,477,1523,0.8385744234800838,0.8575180564674983,-0.018943632987414527,-0.01988298890853599,0.8534149823020563,0.949685534591195,0.9546946815495733
+radio,sleeve,776,1224,0.8466494845360825,0.8570261437908496,-0.010376659254767162,-0.008945735588142937,0.9296866642832515,0.9497422680412371,0.9558823529411765
+radio,tilt,613,1387,0.8466557911908646,0.855803893294881,-0.009148102104016398,-0.01229596475927255,0.9053219354238241,0.9429037520391517,0.9581831290555155
+radio_cpu,(none),30,,0.9333333333333333,,,,,1.0,
+radio_cpu,blur,784,1216,0.8456632653061225,0.859375,-0.013711734693877542,-0.012293157927385405,0.904229860577538,0.9591836734693877,0.9498355263157895
+radio_cpu,glare,886,1114,0.8566591422121896,0.8518850987432675,0.0047740434689221845,0.005150694170668082,1.0434675987197062,0.95372460496614,0.9533213644524237
+radio_cpu,jpeg,1173,827,0.8397271952259164,0.8742442563482467,-0.03451706112233022,-0.032355837954415816,0.7622330278668128,0.9403239556692242,0.9721886336154776
+radio_cpu,low_resolution,721,1279,0.8474341192787794,0.8577013291634089,-0.01026720988462948,-0.014172564578817179,0.8907961603573824,0.9431345353675451,0.9593432369038312
+radio_cpu,motion_blur,311,1689,0.8520900321543409,0.8543516873889876,-0.00226165523464672,-0.005474065748900622,0.9562987453504237,0.932475884244373,0.9573712255772646
+radio_cpu,occlusion_black,302,1698,0.7947019867549668,0.8645465253239105,-0.06984453856894368,-0.10199146906209577,0.48740900221843453,0.8807947019867549,0.9664310954063604
+radio_cpu,occlusion_solid,315,1685,0.7555555555555555,0.8724035608308606,-0.11684800527530503,-0.14336920312335996,0.3825212603154625,0.8380952380952381,0.9750741839762611
+radio_cpu,shadow,477,1523,0.8385744234800838,0.8588312541037426,-0.020256830623658795,-0.021330168581386217,0.8429903974050028,0.949685534591195,0.9546946815495733
+radio_cpu,sleeve,776,1224,0.8479381443298969,0.8578431372549019,-0.009904992925005018,-0.008358087423407793,0.9337118401952522,0.9497422680412371,0.9558823529411765
+radio_cpu,tilt,613,1387,0.8466557911908646,0.8572458543619322,-0.010590063171067587,-0.013844592186385632,0.8935629720394416,0.9429037520391517,0.9581831290555155
+sift,(none),30,,1.0,,,,,1.0,
+sift,blur,784,1216,0.9732142857142857,0.9786184210526315,-0.005404135338345828,-0.005298551299124865,0.7952746747250431,0.9974489795918368,0.9983552631578947
+sift,glare,886,1114,0.9785553047404063,0.9748653500897666,0.003689954650639704,0.0035375210358125674,1.1706033173602342,0.9988713318284425,0.9973070017953322
+sift,jpeg,1173,827,0.9744245524296675,0.9794437726723095,-0.0050192202426420085,-0.004893267364774102,0.802289789947098,0.9974424552429667,0.9987908101571947
+sift,low_resolution,721,1279,0.9764216366158114,0.9765441751368257,-0.00012253852101429263,-0.001200011713683732,0.9488392057336053,0.9958391123439667,0.9992181391712275
+sift,motion_blur,311,1689,0.9646302250803859,0.9786856127886323,-0.014055387708246436,-0.01540769543735049,0.5658438695832424,0.9935691318327974,0.9988158673771462
+sift,occlusion_black,302,1698,0.9801324503311258,0.9758539458186102,0.004278504512515657,0.0014219618334909208,1.0661502795461677,0.9933774834437086,0.9988221436984688
+sift,occlusion_solid,315,1685,0.9555555555555556,0.9804154302670623,-0.024859874711506746,-0.026756545984363483,0.40573140697178545,0.9936507936507937,0.998813056379822
+sift,shadow,477,1523,0.9790356394129979,0.9757058437294813,0.0033297956835165454,0.002273135524645107,1.1083386717412296,1.0,0.9973736047275115
+sift,sleeve,776,1224,0.9664948453608248,0.9828431372549019,-0.01634829189407716,-0.016021195488607663,0.5069798366168174,0.9961340206185567,0.9991830065359477
+sift,tilt,613,1387,0.967373572593801,0.9805335255948089,-0.013159953001007918,-0.01384853525518772,0.570893491072953,0.9951060358890701,0.9992790194664743
 ```
 
 ### `results/summary_tables/20261208_160447/detectors.csv`
@@ -1965,7 +3424,6 @@ if __name__ == "__main__":
 
     python scripts/02c_train_yolo_obb.py                                  # yolo26n-obb, settings from configs/train.yaml
     python scripts/02c_train_yolo_obb.py --base-model models/best.pt --epochs 20   # fine-tune an existing detector
-    python scripts/02c_train_yolo_obb.py --base-model yolo26s-obb.pt --epochs 20
     python scripts/02c_train_yolo_obb.py --resume results/detector_runs/lorcana_yolo26/weights/last.pt
 
 The best weights are copied to models/best.pt (paths.yaml models.yolo_obb_weights), the weights
@@ -1995,6 +3453,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import src  # noqa: F401  (sets the MPS fallback before torch is imported)
+
+# isort: split
 from src.utils.config import CONFIG_DIR, load_project_config, load_yaml
 from src.utils.device import get_device
 
@@ -2033,7 +3493,7 @@ def main() -> None:
     parser.add_argument("--data", type=Path,
                         default=cfg.resolve_path(train_cfg["dataset_dir"]) / "lorcana_obb.yaml")
     parser.add_argument("--base-model", default=train_cfg["base_model"],
-                        help="yolo26n-obb.pt, yolo26s-obb.pt, yolo26m-obb.pt, ... or a local checkpoint")
+                        help="yolo26n-obb.pt (default) or a local checkpoint")
     parser.add_argument("--epochs", type=int, default=int(train["epochs"]),
                         help="Most passes over the train scenes (default: train.yaml)")
     parser.add_argument("--patience", type=int, default=int(train["patience"]),
@@ -2094,7 +3554,7 @@ if __name__ == "__main__":
 ### `scripts/03a_capture_video.py`
 
 ```python
-[Empty file]
+
 ```
 
 ### `scripts/03b_live_sandbox.py`
@@ -2135,9 +3595,9 @@ import platform
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import Future, ProcessPoolExecutor
 from pathlib import Path
-from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -2146,10 +3606,11 @@ import numpy as np
 # Make `src` importable when run as a script from any directory
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.identification.base import BaseIdentifier, IdentificationResult
-from src.detection.base import BaseDetector, DetectedCard
-# Shared with the benchmark, so the sandbox and 04 build every module the same way
+from src.detection.base import DetectedCard
+
+# Shared with the benchmark, so the sandbox and 04a build every module the same way
 from src.evaluation.harness import DETECTORS, IDENTIFIERS, build_detector, build_identifier
+from src.identification.base import BaseIdentifier, IdentificationResult
 from src.utils.config import ProjectConfig, load_project_config
 from src.utils.db import CardDatabase
 
@@ -2994,25 +4455,27 @@ if __name__ == "__main__":
     main()
 ```
 
-### `scripts/04_run_benchmark.py`
+### `scripts/04a_run_benchmark.py`
 
 ```python
 """Benchmark every identifier and detector + identifier pipeline on identical inputs.
 
-    python scripts/04_run_benchmark.py                                  # the full run
-    python scripts/04_run_benchmark.py --limit 200 --scene-limit 100    # quick smoke run
-    python scripts/04_run_benchmark.py --source corrupted_cards --identifiers phash,dinov3 --sweep blur
-    python scripts/04_run_benchmark.py --source scenes --detectors yolo_obb --pipeline-identifiers none,dinov3
-    python scripts/04_run_benchmark.py --run-name full_1208 --resume    # carry on after a crash / Ctrl-C
-    python scripts/04_run_benchmark.py --run-name full_1208 --summarize-only
-    python scripts/04_run_benchmark.py --dry-run                        # print the plan, run nothing
+    python scripts/04a_run_benchmark.py                                  # the full run
+    python scripts/04a_run_benchmark.py --limit 200 --scene-limit 100    # quick smoke run
+    python scripts/04a_run_benchmark.py --source corrupted_cards --identifiers phash,dinov3 --sweep blur
+    python scripts/04a_run_benchmark.py --source scenes --detectors yolo_obb --pipeline-identifiers none,dinov3
+    python scripts/04a_run_benchmark.py --run-name full_1208 --resume    # carry on after a crash / Ctrl-C
+    python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
+    python scripts/04a_run_benchmark.py --dry-run                        # print the plan, run nothing
 
 What runs (src/evaluation/harness.py does the work, one model in memory at a time):
 
   1. Identifiers on scripts/03c's corrupted crops (--source corrupted_cards).
-     --identifiers: "live" (default: every identifier fast enough for live use), "all" (adds
-     orb_exhaustive / sift_exhaustive, at seconds per card: they get --exhaustive-limit crops and
-     --exhaustive-warmup warm-up calls), or a comma list.
+     --identifiers: "all" (default), "live" (only those fast enough for live use: drops
+     orb_exhaustive / sift_exhaustive), or a comma list. The *_exhaustive baselines take seconds
+     per card, so they get only the first --exhaustive-limit crops (default 100) and
+     --exhaustive-warmup warm-up calls; exhaustive.csv compares each with its shortlist version
+     on exactly those crops.
   2. The same crops at every benchmark.yaml corruption_sweeps level (--sweep, default all four:
      blur, tilt, glare, occlusion; level 0 is the plain run). Each model is loaded once for
      its plain run and all its sweep levels. --sweep-identifiers defaults to the identifiers
@@ -3031,6 +4494,8 @@ Every run measures, per model:
                     for pipelines, the whole frame).
   * accuracy:       Top-1 / Top-5 by exact printing and by card name, the `confident` flag's
                     coverage / precision / recall, and confident calls on non-cards.
+  * per corruption: Top-1 on the plain crops split by the corruptions 03c drew for each one
+                    (its labels.csv), raw and adjusted for the other corruptions on the crop.
   * detection:      precision, recall, mean IoU, false detections on card-free scenes.
   * peak GPU memory.
 
@@ -3040,9 +4505,16 @@ Output (paths.yaml evaluation.*, one folder per --run-name, default the start ti
         identifiers.csv     identifier only, plain crops: accuracy, warm latency, startup, memory
         sweeps.csv          accuracy and latency per identifier, corruption and level (long)
         sweeps_top1.csv     Top-1 per identifier (rows) x corruption level (columns)
+        sweeps_top5.csv     the same for Top-5
+        exhaustive.csv      sift / orb shortlist vs. their *_exhaustive baseline on the same
+                            crops: Top-1, agreement, who got which card right, speed-up
+        corruptions.csv     Top-1 per identifier and 03c corruption: with / without, raw
+                            difference, effect adjusted for the crop's other corruptions
         detectors.csv       detector alone: precision, recall, IoU, detect latency, startup
         pipelines.csv       detector + identifier: end-to-end and found-card accuracy, detect /
-                            identify / total ms per frame, end-to-end fps, startup, memory
+                            identify / total ms per frame, end-to-end fps, startup, memory,
+                            and accuracy by card height in the frame (benchmark.yaml
+                            evaluation.card_height_bands_px) and by crop orientation
         startup.csv         every model: load, cold first call, warm median, cold / warm ratio
         latency.csv         every run and stage: count, mean, median, p95, min, max, fps
         run.json            arguments, hardware, git commit
@@ -3070,9 +4542,24 @@ from tqdm import tqdm
 # Make `src` importable when run as a script from any directory
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.evaluation.harness import (DETECTORS, IDENTIFIERS, CropSample, Harness,  # noqa: E402
-                                    RunResult, load_corrupted_cards, load_scenes, sweep)
-from src.evaluation.metrics import detection_summary, identification_summary  # noqa: E402
+from src.evaluation.harness import (  # noqa: E402
+    DETECTORS,
+    IDENTIFIERS,
+    CropSample,
+    Harness,
+    RunResult,
+    load_corrupted_cards,
+    load_scenes,
+    sweep,
+)
+from src.evaluation.metrics import (  # noqa: E402
+    corruption_summary,
+    detection_summary,
+    identification_summary,
+    mean_ci,
+    ratio_ci,
+    size_orientation_summary,
+)
 from src.utils.config import get_config  # noqa: E402
 from src.utils.corruptions import sweep_levels  # noqa: E402
 from src.utils.db import CardDatabase  # noqa: E402
@@ -3107,8 +4594,9 @@ def parse_args() -> argparse.Namespace:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--source", choices=["all", "corrupted_cards", "scenes"], default="all",
                    help="crops for identifiers alone, scenes for detector + identifier, or both")
-    p.add_argument("--identifiers", default="live",
-                   help="identifiers on the crops: live (default), all, or a comma list")
+    p.add_argument("--identifiers", default="all",
+                   help="identifiers on the crops: all (default), live (drops *_exhaustive), or "
+                        "a comma list")
     p.add_argument("--sweep", default="all",
                    help="corruption sweeps: all (default), none, or a comma list of "
                         "blur,tilt,glare,occlusion")
@@ -3370,7 +4858,7 @@ def identifier_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
         m = r["meta"]
         if m["kind"] != "identifier" or m["source"] != PLAIN_SOURCE or r["cards"].empty:
             continue
-        row = identification_summary(r["cards"], group_by=("identifier",)).iloc[0].to_dict()
+        row = identification_summary(r["cards"], group_by=("identifier",), ci=True).iloc[0].to_dict()
         row.update({
             "device": _device(m),
             "mean_ms": _stat(m, "identify", "mean_ms"),
@@ -3383,9 +4871,12 @@ def identifier_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
         rows.append(row)
     if not rows:
         return pd.DataFrame()
-    cols = ["identifier", "device", "n", "top1", "top5", "name_top1", "name_top5", "coverage",
-            "conf_precision", "conf_recall", "median_ms", "p95_ms", "mean_ms", "fps", "load_ms",
-            "first_call_ms", "startup_ms", "peak_gpu_mb", "errors"]
+    cols = ["identifier", "device", "n", "top1", "top1_lo", "top1_hi", "top5", "top5_lo",
+            "top5_hi", "name_top1",
+            "name_top1_lo", "name_top1_hi", "name_top5", "coverage", "conf_precision",
+            "conf_recall", "shortlist_recall",
+            "miss_not_shortlisted", "miss_after_shortlist", "median_ms", "p95_ms", "mean_ms",
+            "fps", "load_ms", "first_call_ms", "startup_ms", "peak_gpu_mb", "errors"]
     df = pd.DataFrame(rows)
     return df[[c for c in cols if c in df]].sort_values(["top1", "median_ms"],
                                                         ascending=[False, True])
@@ -3395,7 +4886,7 @@ def sweep_tables(runs: List[Dict[str, Any]]) -> tuple:
     swept = [r for r in runs if r["meta"]["kind"] == "identifier"
              and r["meta"]["source"].startswith("sweep_") and not r["cards"].empty]
     if not swept:
-        return pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     cards = pd.concat([r["cards"] for r in swept], ignore_index=True)
     # Level 0 of every sweep is the plain run of the same crops
     plain = [r["cards"] for r in runs if r["meta"]["kind"] == "identifier"
@@ -3404,13 +4895,94 @@ def sweep_tables(runs: List[Dict[str, Any]]) -> tuple:
     for kind in cards["corruption"].dropna().unique():
         for df in plain:
             cards = pd.concat([cards, df.assign(corruption=kind, level=0.0)], ignore_index=True)
-    long = identification_summary(cards, group_by=("identifier", "corruption", "level"))
-    long = long[["identifier", "corruption", "level", "n", "top1", "top5", "name_top1",
-                 "coverage", "conf_precision", "median_ms", "p95_ms"]]
-    wide = long.assign(column=long["corruption"] + "_" + long["level"].map("{:g}".format))
-    order = list(dict.fromkeys(wide.sort_values(["corruption", "level"])["column"]))
-    wide = wide.pivot(index="identifier", columns="column", values="top1")[order].reset_index()
-    return long, wide
+    long = identification_summary(cards, group_by=("identifier", "corruption", "level"), ci=True)
+    long = long[[c for c in ["identifier", "corruption", "level", "n", "top1", "top1_lo",
+                             "top1_hi", "top5", "top5_lo", "top5_hi", "name_top1",
+                             "shortlist_recall", "coverage",
+                             "conf_precision", "median_ms", "p95_ms"] if c in long]]
+    labelled = long.assign(column=long["corruption"] + "_" + long["level"].map("{:g}".format))
+    order = list(dict.fromkeys(labelled.sort_values(["corruption", "level"])["column"]))
+    wide = {metric: labelled.pivot(index="identifier", columns="column", values=metric)[order]
+            .reset_index() for metric in ("top1", "top5")}
+    return long, wide["top1"], wide["top5"]
+
+
+def exhaustive_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
+    """Each *_exhaustive baseline vs. its shortlist identifier, on the same plain crops.
+
+    The baseline only runs on the first --exhaustive-limit crops, so the shortlist run's rows are
+    cut down to exactly those crops (matched by file name) before anything is compared.
+    """
+    plain = {r["meta"]["identifier"]: r["cards"] for r in runs
+             if r["meta"]["kind"] == "identifier" and r["meta"]["source"] == PLAIN_SOURCE
+             and not r["cards"].empty}
+    rows = []
+    for name, slow in plain.items():
+        fast_name = name.removesuffix("_exhaustive")
+        if fast_name == name or fast_name not in plain:
+            continue
+        slow = slow[slow["true_id"].notna()].astype({"sample": str})
+        fast = plain[fast_name]
+        fast = fast[fast["true_id"].notna()].astype({"sample": str})
+        fast = fast[fast["sample"].isin(set(slow["sample"]))]
+        both = slow.merge(fast, on="sample", suffixes=("_ex", "_sl"))
+        if both.empty:
+            continue
+        ex_right = pd.to_numeric(both["rank_ex"], errors="coerce").fillna(-1) == 0
+        sl_right = pd.to_numeric(both["rank_sl"], errors="coerce").fillna(-1) == 0
+        s = identification_summary(fast[fast["sample"].isin(both["sample"])], ("identifier",)).iloc[0]
+        e = identification_summary(slow[slow["sample"].isin(both["sample"])], ("identifier",)).iloc[0]
+        rows.append({
+            "identifier": fast_name, "baseline": name, "n": len(both),
+            "shortlist_top1": s["top1"], "exhaustive_top1": e["top1"],
+            "top1_diff": e["top1"] - s["top1"],
+            # paired: both versions on the same crops, so resample crops, not each run alone
+            **dict(zip(("top1_diff_lo", "top1_diff_hi"),
+                       mean_ci(ex_right.to_numpy(float) - sl_right.to_numpy(float)))),
+            "shortlist_name_top1": s["name_top1"], "exhaustive_name_top1": e["name_top1"],
+            # numeric: a blank id read back from CSV makes the column float (128.0 vs 128)
+            "same_top1": float((pd.to_numeric(both["top1_id_ex"], errors="coerce").astype(float)
+                                == pd.to_numeric(both["top1_id_sl"], errors="coerce").astype(float)).mean()),
+            "only_exhaustive_right": int((ex_right & ~sl_right).sum()),
+            "only_shortlist_right": int((sl_right & ~ex_right).sum()),
+            "shortlist_median_ms": s["median_ms"], "exhaustive_median_ms": e["median_ms"],
+            "speedup": e["median_ms"] / s["median_ms"] if s["median_ms"] else float("nan"),
+        })
+    return pd.DataFrame(rows)
+
+
+def corruption_labels_path() -> Path:
+    """scripts/03c's labels.csv: the file name, card id and corruptions of every plain crop."""
+    return get_config().path("identification_testing", "corrupted_cards_dir") / "labels.csv"
+
+
+def corruption_table(runs: List[Dict[str, Any]], labels_path: Optional[Path] = None) -> pd.DataFrame:
+    """Top-1 per identifier and 03c corruption on the plain crops (metrics.corruption_summary).
+
+    Each identifier run's card rows are joined to labels.csv on the crop file name. If a joined
+    row's card id disagrees with labels.csv, the crops were regenerated after the run: the table
+    is skipped rather than pairing results with the wrong corruptions.
+    """
+    plain = [r["cards"] for r in runs if r["meta"]["kind"] == "identifier"
+             and r["meta"]["source"] == PLAIN_SOURCE and not r["cards"].empty]
+    labels_path = Path(labels_path) if labels_path else corruption_labels_path()
+    if not plain or not labels_path.is_file():
+        return pd.DataFrame()
+    labels = pd.read_csv(labels_path, dtype={"file": str, "corruptions": str})
+    cards = pd.concat(plain, ignore_index=True)
+    cards = cards[cards["true_id"].notna()].astype({"sample": str})
+    joined = cards.merge(labels[["file", "card_id", "corruptions"]], how="left",
+                         left_on="sample", right_on="file", validate="many_to_one")
+    unmatched = int(joined["file"].isna().sum())
+    mismatched = int((joined["file"].notna()
+                      & (pd.to_numeric(joined["card_id"], errors="coerce")
+                         != pd.to_numeric(joined["true_id"], errors="coerce"))).sum())
+    if unmatched or mismatched:
+        print(f"Skipping corruptions.csv: {unmatched} crops missing from {labels_path} and "
+              f"{mismatched} with a different card id (were the 03c crops regenerated after "
+              "this run?)")
+        return pd.DataFrame()
+    return corruption_summary(joined, group_by=("identifier",))
 
 
 def _detector_runs(runs: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -3428,9 +5000,9 @@ def _detector_runs(runs: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
 
 def detector_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
     rows = []
-    for det, r in _detector_runs(runs).items():
+    for r in _detector_runs(runs).values():
         m = r["meta"]
-        row = detection_summary(r["frames"], r["cards"], group_by=("detector",)).iloc[0].to_dict()
+        row = detection_summary(r["frames"], r["cards"], group_by=("detector",), ci=True).iloc[0].to_dict()
         row.update({
             "device": _device(m),
             "load_ms": _startup(m, "detector_load_ms"),
@@ -3442,13 +5014,19 @@ def detector_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values("recall", ascending=False) if rows else pd.DataFrame()
 
 
+def card_height_edges() -> List[float]:
+    """benchmark.yaml evaluation.card_height_bands_px: the card-height band edges for pipelines.csv."""
+    return list(get_config().benchmark.get("evaluation", {}).get("card_height_bands_px", [150, 190, 300]))
+
+
 def pipeline_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
     rows = []
+    edges = card_height_edges()
     for r in runs:
         m, cards, frames = r["meta"], r["cards"], r["frames"]
         if m["kind"] != "pipeline" or m["identifier"] is None or frames.empty:
             continue
-        e2e = identification_summary(cards, group_by=("pipeline",)).iloc[0]
+        e2e = identification_summary(cards, group_by=("pipeline",), ci=True, cluster="sample").iloc[0]
         found = cards[cards["matched"].fillna(False).astype(bool)]
         found_top1 = (identification_summary(found, group_by=("pipeline",)).iloc[0]["top1"]
                       if not found.empty else float("nan"))
@@ -3462,8 +5040,13 @@ def pipeline_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
             "frames": len(frames),
             "cards": n_gt,
             "recall": frames["n_matched"].sum() / n_gt if n_gt else float("nan"),
+            **dict(zip(("recall_lo", "recall_hi"), ratio_ci(frames["n_matched"], frames["n_gt"]))),
             "e2e_top1": e2e["top1"],          # labelled cards found AND named right
+            "e2e_top1_lo": e2e["top1_lo"],    # error bars resample whole scenes
+            "e2e_top1_hi": e2e["top1_hi"],
             "e2e_top5": e2e["top5"],
+            "e2e_top5_lo": e2e.get("top5_lo"),
+            "e2e_top5_hi": e2e.get("top5_hi"),
             "e2e_name_top1": e2e["name_top1"],
             "found_top1": found_top1,         # of the cards the detector found
             "conf_precision": e2e["conf_precision"],
@@ -3478,6 +5061,9 @@ def pipeline_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
             "startup_ms": float(np.nansum(list(startup.values()))),
             "peak_gpu_mb": m.get("peak_gpu_memory_mb"),
             "device": _device(m),
+            # by card height in the frame and by crop orientation (runs logged before these
+            # columns existed leave them out)
+            **size_orientation_summary(cards, edges),
         })
     return (pd.DataFrame(rows).sort_values(["e2e_top1", "total_median_ms"], ascending=[False, True])
             if rows else pd.DataFrame())
@@ -3543,8 +5129,10 @@ def summarize(raw_dir: Path, out_dir: Path, args: argparse.Namespace) -> None:
         "pipelines": pipeline_table(runs),
         "startup": startup_table(runs),
         "latency": latency_table(runs),
+        "corruptions": corruption_table(runs),
+        "exhaustive": exhaustive_table(runs),
     }
-    tables["sweeps"], tables["sweeps_top1"] = sweep_tables(runs)
+    tables["sweeps"], tables["sweeps_top1"], tables["sweeps_top5"] = sweep_tables(runs)
     for name, df in tables.items():
         if not df.empty:
             df.to_csv(out_dir / f"{name}.csv", index=False)
@@ -3560,9 +5148,8 @@ def summarize(raw_dir: Path, out_dir: Path, args: argparse.Namespace) -> None:
     }, indent=2, default=str), encoding="utf-8")
 
     show = {
-        "identifiers": ["identifier", "device", "n", "top1", "top5", "name_top1",
-                        "conf_precision", "median_ms", "p95_ms", "fps", "load_ms",
-                        "first_call_ms", "peak_gpu_mb"],
+        "identifiers": ["identifier", "device", "n", "top1", "top1_lo", "top1_hi", "name_top1",
+                        "conf_precision", "shortlist_recall", "median_ms", "p95_ms", "load_ms", "peak_gpu_mb"],
         "detectors": ["detector", "device", "frames", "precision", "recall", "mean_iou",
                       "empty_with_detections", "median_ms", "p95_ms", "fps", "load_ms",
                       "first_call_ms"],
@@ -3572,6 +5159,12 @@ def summarize(raw_dir: Path, out_dir: Path, args: argparse.Namespace) -> None:
         "startup": ["kind", "model", "device", "load_ms", "first_call_ms", "warm_median_ms",
                     "cold_vs_warm"],
         "sweeps_top1": None,
+        "sweeps_top5": None,
+        "exhaustive": ["identifier", "n", "shortlist_top1", "exhaustive_top1", "same_top1",
+                       "only_exhaustive_right", "only_shortlist_right", "shortlist_median_ms",
+                       "exhaustive_median_ms", "speedup"],
+        "corruptions": ["identifier", "corruption", "n_with", "top1_with", "top1_without",
+                        "raw_diff", "adjusted_effect"],
     }
     with pd.option_context("display.width", 200, "display.max_columns", 30,
                            "display.float_format", "{:,.3f}".format):
@@ -3601,7 +5194,7 @@ def main() -> None:
             run(args, db, raw_dir)
         except KeyboardInterrupt:
             print(f"\nInterrupted. Finished runs are saved; carry on with:\n"
-                  f"  python scripts/04_run_benchmark.py --run-name {args.run_name} --resume")
+                  f"  python scripts/04a_run_benchmark.py --run-name {args.run_name} --resume")
             sys.exit(130)
         if args.dry_run:
             if not any(raw_dir.iterdir()):
@@ -3619,26 +5212,463 @@ if __name__ == "__main__":
     main()
 ```
 
+### `scripts/04b_measure_startup.py`
+
+```python
+"""Cold startup and RAM of every detector / identifier, each in its own fresh process.
+
+    python scripts/04b_measure_startup.py                                   # live models, 5 repeats
+    python scripts/04b_measure_startup.py --models dinov3,dinov3_cpu --repeats 10
+    python scripts/04b_measure_startup.py --between-runs "<command that empties the file cache>"
+    python scripts/04b_measure_startup.py --run-name startup_1212 --resume    # carry on after Ctrl-C
+    python scripts/04b_measure_startup.py --run-name startup_1212 --summarize-only
+    python scripts/04b_measure_startup.py --dry-run                           # print the plan
+
+Why a separate script: 04a_run_benchmark.py measures steady-state speed in one long process.
+It pays the one-off costs (imports, CUDA context, cuBLAS / cuDNN) before timing anything, warms
+every model up, and loads models one after another, so later ones start on a warm disk cache.
+That's right for comparing models, but it hides what a user waits for when an app starts. Here
+every measurement is a new Python process that loads exactly one model, with nothing paid ahead.
+
+Each child process times, in order (time.perf_counter, GPU synced where a GPU is involved):
+  * interpreter_ms:  process creation (psutil) -> this script's first line: Python itself
+  * import_ms:       src + the harness (torch, OpenCV, pandas), shared by every model
+  * device_init_ms:  GPU models only: CUDA / MPS context and a first tiny kernel (0 on the CPU)
+  * db_ms:           identifiers only: the SQLite catalog (detectors don't need it)
+  * load_ms:         building the model: its own library imports, weights, index, ONNX sessions
+  * first_call_ms:   the cold first inference (cuBLAS / cuDNN and lazy CUDA modules land here)
+  * warm_median_ms:  median of --warm-calls more calls, for comparison
+  startup_ms = import + device_init + db + load + first_call   (script start -> first result)
+  process_ms = interpreter + startup                           (process start -> first result)
+
+and RAM (psutil resident memory, MiB) before / after each stage plus the process peak
+(Windows peak working set; ru_maxrss elsewhere), and GPU memory resident after load / peak.
+Test inputs (one 03c crop or one 02b test scene) are read before the model loads, untimed.
+
+Disk cache: by default every model is first run once and thrown away ("prime"), so all repeats
+see the same warm file cache. To measure true cold reads, clear the OS file cache before each
+child with --between-runs (Windows: RAMMap -Ew, needs admin; Linux: drop_caches; macOS: purge);
+priming is then skipped. Repeats run in a fresh shuffled order each round (--seed).
+
+Output (paths.yaml evaluation.*):
+    results/raw_logs/<run>/startup/<model>__r<k>.json   one child each (r0 = prime, not counted)
+    results/summary_tables/<run>/
+        startup_cold.csv          one row per counted child
+        startup_cold_summary.csv  per model: median (min-max) stages, RAM, GPU memory; for
+                                  dinov3 / radio, the extra GPU startup vs. the *_cpu twin, the
+                                  time saved per card and the cards until the GPU pays off
+        startup_cold.json         arguments, hardware, git commit
+"""
+from __future__ import annotations
+
+import time
+
+T0 = time.perf_counter()  # as early as possible: interpreter_ms ends here
+T0_WALL = time.time()
+
+import argparse  # noqa: E402
+import datetime as _dt  # noqa: E402
+import json  # noqa: E402
+import logging  # noqa: E402
+import math  # noqa: E402
+import random  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import traceback  # noqa: E402
+import warnings  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any  # noqa: E402
+
+import psutil  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+# Kept in step with src/evaluation/harness.py (checked by tests/test_evaluation.py), but not
+# imported from it: importing the harness pulls in torch, which is one of the things timed here.
+DETECTORS = ["classical", "yolo_obb"]
+IDENTIFIERS = ["ocr", "phash", "sift", "orb", "sift_exhaustive", "orb_exhaustive",
+               "dinov3", "radio", "dinov3_cpu", "radio_cpu"]
+LIVE_MODELS = [n for n in IDENTIFIERS if not n.endswith("_exhaustive")] + DETECTORS
+GPU_MODELS = {"dinov3", "radio", "yolo_obb"}  # run on benchmark.yaml's runtime device
+CPU_TWINS = {"dinov3": "dinov3_cpu", "radio": "radio_cpu"}  # same model forced onto the CPU
+EXHAUSTIVE_WARM_CALLS = 2  # *_exhaustive take seconds per call
+
+
+# ==============================================================================
+# Memory helpers
+# ==============================================================================
+
+def rss_mb(proc: psutil.Process) -> float:
+    """Resident memory of the process right now, in MiB."""
+    return proc.memory_info().rss / 2**20
+
+
+def peak_rss_mb(proc: psutil.Process) -> float:
+    """Most resident memory the process has held since it started, in MiB."""
+    info = proc.memory_info()
+    if hasattr(info, "peak_wset"):  # Windows
+        return info.peak_wset / 2**20
+    import resource  # macOS / Linux
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / 2**20 if sys.platform == "darwin" else peak / 1024  # bytes on macOS, KiB on Linux
+
+
+# ==============================================================================
+# Child: one model, one fresh process
+# ==============================================================================
+
+def measure(model: str, warm_calls: int) -> dict[str, Any]:
+    """Load `model` in this (fresh) process and time every startup stage."""
+    proc = psutil.Process()
+    out: dict[str, Any] = {"model": model,
+                           "kind": "detector" if model in DETECTORS else "identifier",
+                           "interpreter_ms": (T0_WALL - proc.create_time()) * 1000,
+                           "ram_start_mb": rss_mb(proc)}
+
+    def since(t: float) -> float:
+        return (time.perf_counter() - t) * 1000
+
+    t = time.perf_counter()
+    import src  # noqa: F401  (sets the MPS fallback before torch loads)
+    from src.evaluation.harness import (
+        _git_commit,
+        build_detector,
+        build_identifier,
+        load_corrupted_cards,
+        load_scenes,
+    )
+    from src.evaluation.metrics import peak_memory_mb, reset_peak_memory
+    from src.utils.config import get_config
+    from src.utils.db import CardDatabase
+    from src.utils.device import get_device, get_hardware_info, sync_device
+    out["import_ms"] = since(t)
+    out["ram_after_import_mb"] = rss_mb(proc)
+    logging.getLogger("RapidOCR").addFilter(lambda record: record.levelno >= logging.ERROR)
+
+    import torch
+
+    cfg = get_config()
+    device = (get_device(str(cfg.benchmark["runtime"]["device"])) if model in GPU_MODELS
+              else torch.device("cpu"))
+    out["device"] = str(device)
+    t = time.perf_counter()
+    if device.type != "cpu":
+        torch.zeros(1, device=device).add_(1)
+        sync_device(device)
+    out["device_init_ms"] = since(t)
+
+    t = time.perf_counter()
+    db = CardDatabase()
+    db_ms = since(t)
+    out["db_ms"] = db_ms if out["kind"] == "identifier" else 0.0
+
+    # Inputs, untimed: one 03c crop for identifiers, one 02b test scene for detectors
+    if out["kind"] == "identifier":
+        sample = load_corrupted_cards(db, limit=1)[0].load()
+    else:
+        sample = load_scenes(db, "test", limit=1)[0].load()
+    out["ram_before_load_mb"] = rss_mb(proc)
+
+    gpu = device if device.type != "cpu" else None
+    reset_peak_memory(gpu)
+    t = time.perf_counter()
+    if out["kind"] == "identifier":
+        built = build_identifier(model, db, cfg)
+        call = built.identify
+    else:
+        built = build_detector(model, cfg)
+        call = built.detect_and_rectify
+    if gpu is not None:
+        sync_device(gpu)
+    out["load_ms"] = since(t)
+    out["ram_after_load_mb"] = rss_mb(proc)
+    if gpu is not None and gpu.type == "cuda":
+        out["gpu_resident_mb"] = torch.cuda.memory_allocated(gpu) / 2**20
+
+    def timed_call() -> float:
+        t = time.perf_counter()
+        call(sample)
+        if gpu is not None:
+            sync_device(gpu)
+        return since(t)
+
+    out["first_call_ms"] = timed_call()
+    out["ram_after_first_mb"] = rss_mb(proc)
+
+    n = min(warm_calls, EXHAUSTIVE_WARM_CALLS) if model.endswith("_exhaustive") else warm_calls
+    warm = sorted(timed_call() for _ in range(n))
+    out["warm_calls"] = n
+    out["warm_median_ms"] = (warm[(n - 1) // 2] + warm[n // 2]) / 2 if n else math.nan
+    out["ram_after_warm_mb"] = rss_mb(proc)
+    out["ram_peak_mb"] = peak_rss_mb(proc)
+    out["gpu_peak_mb"] = peak_memory_mb(gpu)
+
+    out["startup_ms"] = sum(out[k] for k in ("import_ms", "device_init_ms", "db_ms", "load_ms",
+                                             "first_call_ms"))
+    out["process_ms"] = out["interpreter_ms"] + out["startup_ms"]
+    out["ram_load_mb"] = out["ram_after_load_mb"] - out["ram_before_load_mb"]
+    out["ram_model_mb"] = out["ram_after_warm_mb"] - out["ram_before_load_mb"]
+    out["hardware"] = get_hardware_info(gpu or torch.device("cpu"))
+    out["git_commit"] = _git_commit()
+    return out
+
+
+def child_main(model: str, out_path: Path, warm_calls: int) -> None:
+    warnings.simplefilter("ignore")
+    try:
+        result = measure(model, warm_calls)
+        code = 0
+    except Exception as exc:  # report it to the parent instead of a bare traceback
+        result = {"model": model, "error": f"{type(exc).__name__}: {exc}",
+                  "traceback": traceback.format_exc()}
+        code = 1
+    out_path.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+    sys.exit(code)
+
+
+# ==============================================================================
+# Parent: plan, launch children, summarize
+# ==============================================================================
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--models", default="live",
+                   help="live (default: every live identifier + both detectors), all (adds "
+                        "*_exhaustive), or a comma list")
+    p.add_argument("--repeats", type=int, default=5, help="counted runs per model (default 5)")
+    p.add_argument("--warm-calls", type=int, default=20,
+                   help="warm calls after the first, for warm_median_ms (default 20)")
+    p.add_argument("--between-runs", default=None,
+                   help="shell command run before every child, e.g. one that empties the OS "
+                        "file cache; turns off priming")
+    p.add_argument("--no-prime", action="store_true",
+                   help="skip the thrown-away first run of each model")
+    p.add_argument("--seed", type=int, default=0, help="shuffle seed for the run order")
+    p.add_argument("--timeout", type=float, default=900, help="seconds per child (default 900)")
+    p.add_argument("--run-name", default=None, help="default: startup_<start time>")
+    p.add_argument("--resume", action="store_true", help="keep finished children, run the rest")
+    p.add_argument("--summarize-only", action="store_true", help="rebuild the tables only")
+    p.add_argument("--dry-run", action="store_true", help="print the plan and exit")
+    p.add_argument("--child", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--out", default=None, help=argparse.SUPPRESS)
+    args = p.parse_args()
+    if args.child:
+        return args
+
+    if (args.resume or args.summarize_only) and not args.run_name:
+        p.error("--resume and --summarize-only need --run-name")
+    args.run_name = args.run_name or _dt.datetime.now().strftime("startup_%Y%m%d_%H%M%S")
+    presets = {"live": LIVE_MODELS, "all": IDENTIFIERS + DETECTORS}
+    names = presets.get(args.models) or [m.strip() for m in args.models.split(",") if m.strip()]
+    unknown = [m for m in names if m not in IDENTIFIERS + DETECTORS]
+    if unknown:
+        p.error(f"unknown models: {', '.join(unknown)}")
+    args.models = list(dict.fromkeys(names))
+    args.prime = not args.no_prime and not args.between_runs
+    return args
+
+
+def cache_label(args: argparse.Namespace) -> str:
+    if args.between_runs:
+        return "after --between-runs"
+    return "warm (primed)" if args.prime else "unprimed"
+
+
+def plan_jobs(args: argparse.Namespace) -> list[tuple[str, int]]:
+    """(model, repeat) in run order: primes first (repeat 0), then each round shuffled."""
+    rng = random.Random(args.seed)
+    jobs = [(m, 0) for m in args.models] if args.prime else []
+    for r in range(1, args.repeats + 1):
+        order = list(args.models)
+        rng.shuffle(order)
+        jobs += [(m, r) for m in order]
+    return jobs
+
+
+def run_children(args: argparse.Namespace, raw_dir: Path) -> None:
+    jobs = plan_jobs(args)
+    done = {p.stem for p in raw_dir.glob("*.json")} if raw_dir.is_dir() else set()
+    if done and not args.resume and not args.dry_run:
+        raise SystemExit(f"{raw_dir} already holds {len(done)} runs: add --resume to carry on, "
+                         "or pick a new --run-name")
+    todo = [(m, r) for m, r in jobs if f"{m}__r{r}" not in done]
+    print(f"Run '{args.run_name}': {len(todo)} child processes to do"
+          + (f", {len(jobs) - len(todo)} already saved" if len(todo) < len(jobs) else "")
+          + f" | cache: {cache_label(args)}")
+    if args.dry_run:
+        for m, r in todo:
+            print(f"  {m}  r{r}" + ("  (prime, not counted)" if r == 0 else ""))
+        return
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for i, (model, rep) in enumerate(todo, 1):
+        if args.between_runs:
+            subprocess.run(args.between_runs, shell=True, check=False)
+        out = raw_dir / f"{model}__r{rep}.json"
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--child", model, "--out", str(out),
+               "--warm-calls", str(args.warm_calls)]
+        label = f"[{i}/{len(todo)}] {model} r{rep}" + (" (prime)" if rep == 0 else "")
+        try:
+            done_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout,
+                                       cwd=REPO, check=False)
+        except subprocess.TimeoutExpired:
+            out.write_text(json.dumps({"model": model, "error": f"timeout after {args.timeout} s"}),
+                           encoding="utf-8")
+            print(f"{label}: timed out")
+            continue
+        if not out.is_file():
+            out.write_text(json.dumps({"model": model, "error": "child wrote no result",
+                                       "stderr": done_proc.stderr[-2000:]}), encoding="utf-8")
+        result = json.loads(out.read_text(encoding="utf-8"))
+        result.update({"repeat": rep, "order": i, "cache": cache_label(args)})
+        out.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+        if "error" in result:
+            print(f"{label}: FAILED {result['error']}")
+        else:
+            print(f"{label}: startup {result['startup_ms']:,.0f} ms "
+                  f"(load {result['load_ms']:,.0f}, first call {result['first_call_ms']:,.0f}) | "
+                  f"RAM +{result['ram_model_mb']:,.0f} MiB, peak {result['ram_peak_mb']:,.0f} MiB")
+
+
+STAGES = ["interpreter_ms", "import_ms", "device_init_ms", "db_ms", "load_ms", "first_call_ms",
+          "startup_ms", "process_ms", "warm_median_ms"]
+MEMORY = ["ram_after_import_mb", "ram_load_mb", "ram_model_mb", "ram_peak_mb", "gpu_resident_mb",
+          "gpu_peak_mb"]
+
+
+def summarize(raw_dir: Path, out_dir: Path, args: argparse.Namespace) -> None:
+    import pandas as pd
+
+    rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(raw_dir.glob("*.json"))]
+    if not rows:
+        print(f"No runs saved in {raw_dir}: nothing to summarize")
+        return
+    failed = [r for r in rows if "error" in r]
+    for r in failed:
+        print(f"  failed: {r['model']} r{r.get('repeat')}: {r['error']}")
+    counted = [r for r in rows if "error" not in r and r.get("repeat", 1) > 0]
+    if not counted:
+        print("No successful counted runs to summarize")
+        return
+    hardware, commit = counted[0].get("hardware"), counted[0].get("git_commit")
+    df = pd.DataFrame([{k: v for k, v in r.items() if k not in ("hardware", "git_commit")}
+                       for r in counted])
+    for col in STAGES + MEMORY:
+        if col not in df:
+            df[col] = float("nan")
+    df = df.sort_values(["kind", "model", "repeat"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cols = ["model", "kind", "device", "repeat", "order", "cache"] + STAGES + \
+        ["ram_start_mb", "ram_after_import_mb", "ram_before_load_mb", "ram_after_load_mb",
+         "ram_after_first_mb", "ram_after_warm_mb"] + MEMORY[1:] + ["warm_calls"]
+    df[[c for c in cols if c in df]].to_csv(out_dir / "startup_cold.csv", index=False)
+
+    grouped = df.groupby(["kind", "model", "device"], sort=False)
+    summary = grouped[STAGES + MEMORY].median()
+    summary["startup_min_ms"] = grouped["startup_ms"].min()
+    summary["startup_max_ms"] = grouped["startup_ms"].max()
+    summary["n"] = grouped.size()
+    summary = summary.reset_index()
+
+    # When does the GPU pay off? Extra startup over the CPU twin / time saved per card.
+    for gpu_name, cpu_name in CPU_TWINS.items():
+        g, c = summary[summary["model"] == gpu_name], summary[summary["model"] == cpu_name]
+        if g.empty or c.empty or str(g["device"].iloc[0]) == "cpu":
+            continue
+        extra = float(g["startup_ms"].iloc[0] - c["startup_ms"].iloc[0])
+        saving = float(c["warm_median_ms"].iloc[0] - g["warm_median_ms"].iloc[0])
+        cards = 0 if extra <= 0 else (math.ceil(extra / saving) if saving > 0 else float("nan"))
+        summary.loc[g.index, ["cpu_twin", "gpu_extra_startup_ms", "saving_per_card_ms",
+                              "breakeven_cards"]] = [cpu_name, extra, saving, cards]
+    summary = summary.sort_values(["kind", "startup_ms"])
+    summary.to_csv(out_dir / "startup_cold_summary.csv", index=False)
+
+    (out_dir / "startup_cold.json").write_text(json.dumps({
+        "run_name": args.run_name,
+        "summarized": _dt.datetime.now().isoformat(timespec="seconds"),
+        "children": len(rows), "counted": len(counted), "failed": len(failed),
+        "cache": counted[0].get("cache"),
+        "git_commit": commit, "hardware": hardware,
+        "arguments": {k: v for k, v in vars(args).items() if k not in ("child", "out")},
+    }, indent=2, default=str), encoding="utf-8")
+
+    show = ["model", "device", "n", "import_ms", "device_init_ms", "load_ms", "first_call_ms",
+            "startup_ms", "warm_median_ms", "ram_model_mb", "ram_peak_mb", "gpu_peak_mb",
+            "breakeven_cards"]
+    with pd.option_context("display.width", 220, "display.max_columns", 30,
+                           "display.float_format", "{:,.1f}".format):
+        print("\n== startup_cold_summary (medians) ==")
+        print(summary[[c for c in show if c in summary]].to_string(index=False))
+    print(f"\nSummary tables -> {out_dir}")
+
+
+def main() -> None:
+    args = parse_args()
+    if args.child:
+        child_main(args.child, Path(args.out), args.warm_calls)
+        return
+    from src.utils.config import get_config
+
+    cfg = get_config()
+    raw_dir = cfg.path("evaluation", "raw_logs_dir") / args.run_name / "startup"
+    out_dir = cfg.path("evaluation", "summary_tables_dir") / args.run_name
+    if not args.summarize_only:
+        try:
+            run_children(args, raw_dir)
+        except KeyboardInterrupt:
+            print(f"\nInterrupted. Finished runs are saved; carry on with:\n"
+                  f"  python scripts/04b_measure_startup.py --run-name {args.run_name} --resume")
+            sys.exit(130)
+        if args.dry_run:
+            return
+    elif not raw_dir.is_dir():
+        raise SystemExit(f"No raw logs at {raw_dir}")
+    summarize(raw_dir, out_dir, args)
+
+
+if __name__ == "__main__":
+    main()
+```
+
 ### `scripts/05_generate_plots.py`
 
 ```python
-"""Charts from a finished scripts/04_run_benchmark.py run.
+"""Charts from a finished scripts/04a_run_benchmark.py run (and the newest 04b run).
 
-    python scripts/05_generate_plots.py                         # the newest run
+    python scripts/05_generate_plots.py                         # the newest 04a run
     python scripts/05_generate_plots.py --run-name full_1208
     python scripts/05_generate_plots.py --format svg --dpi 200
 
 Reads results/summary_tables/<run>/ (and, for the distribution charts, results/raw_logs/<run>/)
-and writes results/figures/<run>/:
+and writes results/figures/<run>/. Where a summary has error bars (*_lo / *_hi, 95% bootstrap
+ranges), the charts draw them.
 
+From 04a_run_benchmark.py:
     identifier_accuracy_vs_latency   Top-1 on the corrupted crops vs warm median ms per card
                                      (log scale), GPU and CPU runs marked, 30 fps budget line
     identifier_latency_spread        per-card identify ms: box = quartiles, whiskers = p5-p95
+    identifier_top1_vs_top5          Top-1 and Top-5 per identifier: how often the right card is
+                                     the answer vs among the first five
     sweeps_top1                      Top-1 at every corruption level, one panel per corruption
+    sweeps_top5                      the same for Top-5
+    corruption_effects               heatmap: how much each 03c corruption changes each
+                                     identifier's Top-1, adjusted for the crop's other ones
+    exhaustive_vs_shortlist          sift / orb shortlist vs exhaustive Top-1 on the same crops
+    shortlist_misses                 sift / orb: right, wrong though shortlisted, never shortlisted
     pipeline_accuracy                detector recall, Top-1 on found cards, end-to-end Top-1
+    pipeline_accuracy_by_size        Top-1 on found cards per card-height band, one panel per
+                                     detector, each band labelled with the cards scanned
+    pipeline_accuracy_by_orientation Top-1 on found cards, upright vs turned (upside-down) crops
     pipeline_latency_breakdown       median detect + identify ms per frame, total median / p95
     pipeline_latency_vs_cards        median frame ms against the number of cards detected
-    startup                          load + cold first call per model
+    startup                          load + cold first call per model (warm process)
+
+From 04b_measure_startup.py (this run's folder if it holds startup_cold_summary.csv, else the
+newest folder that does):
+    startup_cold                     process start -> first result, split into stages, per model
+    memory_cold                      RAM each model adds, and its peak GPU memory
 
 Each chart's numbers are in the summary CSV it is drawn from, which doubles as its table view.
 A chart whose input is missing (e.g. a run without sweeps) is skipped with a note.
@@ -3649,7 +5679,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import matplotlib
 
@@ -3657,8 +5687,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
-from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, NullFormatter, PercentFormatter  # noqa: E402
+from matplotlib.ticker import (  # noqa: E402
+    FuncFormatter,
+    LogLocator,
+    MaxNLocator,
+    NullFormatter,
+    PercentFormatter,
+)
 
 # Make `src` importable when run as a script from any directory
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -3682,6 +5719,8 @@ IDENTIFIER_ORDER = ["sift", "orb", "dinov3", "radio", "ocr", "phash"]
 DEVICE_COLOR = {"cuda": SERIES[0], "mps": SERIES[0], "cpu": SERIES[1]}
 DEVICE_LABEL = {"cuda": "GPU", "mps": "GPU", "cpu": "CPU"}
 FRAME_BUDGET_MS = 1000 / 30
+# Diverging: red = hurts Top-1, blue = helps, neutral gray at zero (equal arms, symmetric scale)
+DIVERGING = LinearSegmentedColormap.from_list("effect", ["#ec4647", "#efefef", "#2370cd"])
 
 plt.rcParams.update({
     "figure.facecolor": SURFACE,
@@ -3732,8 +5771,30 @@ def pipeline_label(detector: str, identifier) -> str:
     return f"{detector} + {identifier}" if isinstance(identifier, str) and identifier else f"{detector} alone"
 
 
-def subtitle(fig: plt.Figure, text: str) -> None:
-    fig.text(0.0, -0.02, text, ha="left", va="top", fontsize=7.5, color=TEXT_2, wrap=True)
+def subtitle(fig: plt.Figure, text: str, y: float = -0.02) -> None:
+    fig.text(0.0, y, text, ha="left", va="top", fontsize=7.5, color=TEXT_2, wrap=True)
+
+
+def points(value: float) -> str:
+    """A share as signed points, without a "-0" for tiny negatives."""
+    rounded = round(value * 100)
+    return f"{rounded:+d}" if rounded else "0"
+
+
+def error_extent(df: pd.DataFrame, col: str) -> Optional[np.ndarray]:
+    """[[below], [above]] distances from df[col] to its 95% range, or None without one."""
+    lo, hi = f"{col}_lo", f"{col}_hi"
+    if lo not in df or hi not in df or df[lo].isna().all():
+        return None
+    v = df[col].to_numpy(float)
+    return np.vstack([np.clip(v - df[lo].to_numpy(float), 0, None),
+                      np.clip(df[hi].to_numpy(float) - v, 0, None)])
+
+
+def base_identifiers(names) -> List[str]:
+    """Identifiers without their *_cpu / *_exhaustive twins (same model), in fixed order."""
+    names = [n for n in dict.fromkeys(names) if not str(n).endswith(("_cpu", "_exhaustive"))]
+    return [n for n in IDENTIFIER_ORDER if n in names] + sorted(set(names) - set(IDENTIFIER_ORDER))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -3749,6 +5810,10 @@ def plot_accuracy_vs_latency(tables: Path, raw: Path, info: dict) -> Optional[pl
     ax.text(FRAME_BUDGET_MS * 1.05, 0.02, "33 ms\n(one 30 fps frame)", transform=ax.get_xaxis_transform(),
             fontsize=7.5, color=TEXT_2, va="bottom")
 
+    yerr = error_extent(df, "top1")
+    if yerr is not None:
+        ax.errorbar(df["median_ms"], df["top1"], yerr=yerr, fmt="none", ecolor=TEXT_2,
+                    elinewidth=1, capsize=0, zorder=2)
     for _, r in df.iterrows():
         dev = str(r["device"])
         ax.scatter(r["median_ms"], r["top1"], s=64, color=DEVICE_COLOR.get(dev, TEXT_2),
@@ -3773,7 +5838,9 @@ def plot_accuracy_vs_latency(tables: Path, raw: Path, info: dict) -> Optional[pl
                       label=d) for d in devices]
     ax.legend(handles=handles, loc="lower right")
     n = int(df["n"].max())
-    subtitle(fig, f"{n:,} crops per identifier. Up and to the left is better. {hardware_note(info)}")
+    bars = " Vertical lines: 95% range of Top-1." if yerr is not None else ""
+    subtitle(fig, f"Up to {n:,} crops per identifier (the *_exhaustive baselines get fewer). "
+                  f"Up and to the left is better.{bars} {hardware_note(info)}")
     return fig
 
 
@@ -3815,10 +5882,14 @@ def plot_latency_spread(tables: Path, raw: Path, info: dict) -> Optional[plt.Fig
     return fig
 
 
-def plot_sweeps(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+def plot_sweeps(tables: Path, raw: Path, info: dict, metric: str = "top1") -> Optional[plt.Figure]:
     df = read_csv(tables / "sweeps.csv")
     if df is None or df.empty:
         return None
+    if metric not in df:
+        print(f"  (sweeps.csv has no {metric}; skipping sweeps_{metric})")
+        return None
+    label = "Top-1" if metric == "top1" else "Top-5"
     corruptions = [c for c in ["blur", "tilt", "glare", "occlusion"] if c in set(df["corruption"])]
     corruptions += sorted(set(df["corruption"]) - set(corruptions))
     idents = [i for i in IDENTIFIER_ORDER if i in set(df["identifier"])]
@@ -3835,7 +5906,10 @@ def plot_sweeps(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
             s = sub[sub["identifier"] == ident].sort_values("level")
             if s.empty:
                 continue
-            ax.plot(s["level"], s["top1"], color=identifier_color(ident), marker=identifier_marker(ident),
+            if f"{metric}_lo" in s and s[f"{metric}_lo"].notna().any():
+                ax.fill_between(s["level"], s[f"{metric}_lo"], s[f"{metric}_hi"],
+                                color=identifier_color(ident), alpha=0.15, lw=0)
+            ax.plot(s["level"], s[metric], color=identifier_color(ident), marker=identifier_marker(ident),
                     ms=6, mec=SURFACE, mew=1.5, label=ident)
         ax.set_title(corr.capitalize())
         ax.set_xlabel(x_labels.get(corr, "Level"))
@@ -3848,17 +5922,172 @@ def plot_sweeps(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
     for ax in axes.flat[len(corruptions):]:
         ax.set_visible(False)
     for ax in axes[:, 0]:
-        ax.set_ylabel("Top-1 accuracy")
+        ax.set_ylabel(f"{label} accuracy")
         ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
     axes[0, 0].set_ylim(0, 1.0)
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.suptitle("Identifiers: Top-1 as each corruption gets stronger", x=0.0, ha="left", y=1.0,
+    fig.suptitle(f"Identifiers: {label} as each corruption gets stronger", x=0.0, ha="left", y=1.0,
                  fontsize=12, fontweight="bold", color=TEXT)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     fig.legend(handles, labels, loc="upper left", ncol=len(labels), bbox_to_anchor=(0.0, 0.97))
     n = int(df["n"].max())
-    subtitle(fig, f"{n:,} crops per point; level 0 is the plain corrupted-crop run. "
-                  "Exact numbers: sweeps_top1.csv.")
+    bands = " Shaded bands: 95% range." if f"{metric}_lo" in df else ""
+    top5 = " Top-5: the right card is among the first five answers." if metric == "top5" else ""
+    subtitle(fig, f"{n:,} crops per point; level 0 is the plain corrupted-crop run.{bands}{top5} "
+                  f"Exact numbers: sweeps_{metric}.csv.")
+    return fig
+
+
+def plot_sweeps_top5(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    return plot_sweeps(tables, raw, info, metric="top5")
+
+
+def plot_top1_vs_top5(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    df = read_csv(tables / "identifiers.csv")
+    if df is None or "top5" not in df:
+        return None
+    # One row per model: the *_cpu twins score the same, the *_exhaustive ones saw fewer crops
+    df = df[df["identifier"].isin(base_identifiers(df["identifier"]))]
+    df = df.sort_values("top1", ascending=False).reset_index(drop=True)
+    y = np.arange(len(df))
+    h = 0.36
+    fig, ax = plt.subplots(figsize=(7.5, 0.6 * len(df) + 1.4))
+    for k, (col, lab) in enumerate([("top1", "Top-1 (the answer is right)"),
+                                    ("top5", "Top-5 (right card among the first five)")]):
+        offs = (k - 0.5) * (h + 0.04)
+        ax.barh(y + offs, df[col], height=h, color=SERIES[k], edgecolor=SURFACE, linewidth=2, label=lab)
+        xerr = error_extent(df, col)
+        if xerr is not None:
+            ax.errorbar(df[col], y + offs, xerr=xerr, fmt="none", ecolor=TEXT, elinewidth=1, capsize=0)
+        ends = df[col].to_numpy(float) + (xerr[1] if xerr is not None else 0)
+        for yi, v, end in zip(y + offs, df[col], ends):
+            ax.text(end + 0.01, yi, f"{v:.1%}", va="center", fontsize=7, color=TEXT_2)
+    ax.set_yticks(y, df["identifier"], color=TEXT)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1.1)
+    ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    ax.grid(axis="y", visible=False)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.2)
+    ax.set_title("Identifiers: Top-1 vs Top-5 on the corrupted crops", pad=22)
+    bars = " Black lines: 95% range." if error_extent(df, "top5") is not None else ""
+    subtitle(fig, f"{int(df['n'].max()):,} crops per identifier, exact printing. The gap is how often the "
+                  f"right card was a close runner-up, e.g. a pick list could recover it.{bars} "
+                  "Numbers: identifiers.csv.")
+    return fig
+
+
+def plot_corruption_effects(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    df = read_csv(tables / "corruptions.csv")
+    if df is None or df.empty:
+        return None
+    df = df[df["corruption"] != "(none)"]
+    idents = base_identifiers(df["identifier"])
+    df = df[df["identifier"].isin(idents)]
+    grid = df.pivot(index="identifier", columns="corruption", values="adjusted_effect").reindex(idents)
+    grid = grid[grid.mean().sort_values().index]  # most damaging corruption first
+    has_ci = "adjusted_effect_lo" in df and df["adjusted_effect_lo"].notna().any()
+    if has_ci:
+        lo = df.pivot(index="identifier", columns="corruption", values="adjusted_effect_lo").reindex(
+            index=grid.index, columns=grid.columns)
+        hi = df.pivot(index="identifier", columns="corruption", values="adjusted_effect_hi").reindex(
+            index=grid.index, columns=grid.columns)
+    limit = float(np.nanmax(np.abs(grid.to_numpy()))) or 0.01
+
+    fig, ax = plt.subplots(figsize=(0.75 * grid.shape[1] + 2.4, 0.5 * grid.shape[0] + 1.6))
+    mesh = ax.pcolormesh(grid.to_numpy(), cmap=DIVERGING, vmin=-limit, vmax=limit,
+                         edgecolors=SURFACE, linewidth=2)
+    for i, ident in enumerate(grid.index):
+        for j, corr in enumerate(grid.columns):
+            v = grid.loc[ident, corr]
+            if pd.isna(v):
+                continue
+            clear = has_ci and (lo.loc[ident, corr] > 0 or hi.loc[ident, corr] < 0)
+            ax.text(j + 0.5, i + 0.5, points(v), ha="center", va="center", fontsize=7.5,
+                    color=TEXT if clear or not has_ci else TEXT_2,
+                    fontweight="bold" if clear else "normal")
+    ax.set_xticks(np.arange(grid.shape[1]) + 0.5, [c.replace("_", " ") for c in grid.columns],
+                  rotation=35, ha="right")
+    ax.set_yticks(np.arange(grid.shape[0]) + 0.5, grid.index, color=TEXT)
+    ax.invert_yaxis()
+    ax.grid(False)
+    ax.tick_params(length=0)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_visible(False)
+    bar = fig.colorbar(mesh, ax=ax, fraction=0.04, pad=0.02)
+    bar.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: points(v)))
+    bar.set_label("Change in Top-1 (points)", color=TEXT_2)
+    bar.outline.set_visible(False)
+    ax.set_title("Identifiers: what each corruption costs, on the mixed 03c crops")
+    note = " Bold = the 95% range excludes zero (a real effect); gray = could be noise." if has_ci else ""
+    subtitle(fig, "Each crop carries several corruptions at once; a logistic regression holds the others "
+                  f"apart. Red hurts, blue helps.{note} Numbers: corruptions.csv.", y=-0.12)
+    return fig
+
+
+def plot_exhaustive(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    df = read_csv(tables / "exhaustive.csv", quiet=True)
+    if df is None or df.empty:
+        print("  (exhaustive.csv not found; skipping exhaustive_vs_shortlist)")
+        return None
+    df = df.reset_index(drop=True)
+    y = np.arange(len(df))
+    fig, ax = plt.subplots(figsize=(7.5, 0.8 * len(df) + 1.4))
+    for yi, r in df.iterrows():
+        ax.plot([r["shortlist_top1"], r["exhaustive_top1"]], [yi, yi], color=GRID, lw=3, zorder=1)
+    ax.scatter(df["shortlist_top1"], y, s=80, color=SERIES[0], edgecolor=SURFACE, linewidth=2,
+               zorder=3, label="Shortlist (10 cards checked)")
+    ax.scatter(df["exhaustive_top1"], y, s=80, color=SERIES[1], marker="s", edgecolor=SURFACE,
+               linewidth=2, zorder=3, label="Exhaustive (every card checked)")
+    for yi, r in df.iterrows():
+        diff = f"{r['top1_diff'] * 100:+.0f} pts"
+        if "top1_diff_lo" in r and pd.notna(r.get("top1_diff_lo")):
+            diff += f" [{r['top1_diff_lo'] * 100:+.0f}, {r['top1_diff_hi'] * 100:+.0f}]"
+        ax.text(1.01, yi, f"{diff} · shortlist {r['speedup']:.0f}x faster", va="center",
+                fontsize=7.5, color=TEXT_2, transform=ax.get_yaxis_transform())
+    ax.set_yticks(y, df["identifier"], color=TEXT)
+    ax.invert_yaxis()
+    ax.set_ylim(len(df) - 0.4, -0.6)
+    low = float(min(df["shortlist_top1"].min(), df["exhaustive_top1"].min()))
+    ax.set_xlim(max(0.0, np.floor(low * 10) / 10 - 0.05), 1.0)
+    ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    ax.grid(axis="y", visible=False)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.2)
+    ax.set_xlabel("Top-1 accuracy (exact printing), same crops for both")
+    ax.set_title("sift / orb: what the shortlist costs in accuracy", pad=22)
+    subtitle(fig, f"{int(df['n'].max()):,} crops each. Brackets: 95% range of the difference (paired, "
+                  "same crops). A range that includes 0 means no measurable loss. Numbers: exhaustive.csv.")
+    return fig
+
+
+def plot_shortlist_misses(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    df = read_csv(tables / "identifiers.csv")
+    if df is None or "shortlist_recall" not in df or df["shortlist_recall"].isna().all():
+        print("  (no shortlist_recall in identifiers.csv; skipping shortlist_misses)")
+        return None
+    df = df[df["shortlist_recall"].notna()].reset_index(drop=True)
+    parts = [("top1", "Top-1 right"),
+             ("miss_after_shortlist", "Wrong: true card shortlisted, RANSAC picked another"),
+             ("miss_not_shortlisted", "Wrong: true card never shortlisted")]
+    y = np.arange(len(df))
+    fig, ax = plt.subplots(figsize=(7.5, 0.6 * len(df) + 1.6))
+    left = np.zeros(len(df))
+    for k, (col, lab) in enumerate(parts):
+        vals = df[col].to_numpy(float)
+        ax.barh(y, vals, left=left, height=0.55, color=SERIES[k], edgecolor=SURFACE, linewidth=2, label=lab)
+        for yi, (l, v) in enumerate(zip(left, vals)):
+            if v >= 0.04:
+                ax.text(l + v / 2, yi, f"{v:.0%}", ha="center", va="center", fontsize=7.5, color=TEXT)
+        left += vals
+    ax.set_yticks(y, df["identifier"], color=TEXT)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1)
+    ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    ax.grid(axis="y", visible=False)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=1, borderaxespad=0.2)
+    ax.set_title("sift / orb: where the misses happen", pad=52)
+    subtitle(fig, "Plain 03c crops. A miss the shortlist caused needs a bigger shortlist "
+                  "(shortlist_size, index_nprobe); one RANSAC caused needs a better match check. "
+                  "Numbers: identifiers.csv.")
     return fig
 
 
@@ -3876,6 +6105,30 @@ def _pipelines(tables: Path) -> Optional[pd.DataFrame]:
     return df
 
 
+def _height_bands(df: pd.DataFrame) -> List[Tuple[str, str]]:
+    """(column suffix, axis label) for every card-height band pipelines.csv has, smallest first."""
+    out = []
+    for col in df.columns:
+        if not col.startswith("cards_"):
+            continue
+        band = col[len("cards_"):]
+        if band.startswith("lt"):
+            label, key = f"<{band[2:]}", float(band[2:]) - 1e6
+        elif band.startswith("ge"):
+            label, key = f"{band[2:]}+", float(band[2:]) + 1e6
+        else:
+            lo, hi = band.split("_")
+            label, key = f"{lo}\u2013{hi}", float(lo)
+        out.append((key, band, label))
+    return [(b, lab) for _, b, lab in sorted(out)]
+
+
+def _bar_labels(ax, xs, vals, fontsize=6.5):
+    for x, v in zip(xs, vals):
+        if v == v:
+            ax.text(x, v + 0.015, f"{v:.0%}", ha="center", va="bottom", fontsize=fontsize, color=TEXT_2)
+
+
 def plot_pipeline_accuracy(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
     df = read_csv(tables / "pipelines.csv")
     if df is None:
@@ -3890,8 +6143,12 @@ def plot_pipeline_accuracy(tables: Path, raw: Path, info: dict) -> Optional[plt.
     for k, (col, lab) in enumerate(metrics):
         offs = (k - 1) * (h + 0.02)
         ax.barh(y + offs, df[col], height=h, color=SERIES[k], edgecolor=SURFACE, linewidth=1, label=lab)
-        for yi, v in zip(y + offs, df[col]):
-            ax.text(v + 0.01, yi, f"{v:.0%}", va="center", fontsize=7, color=TEXT_2)
+        xerr = error_extent(df, col)
+        if xerr is not None:
+            ax.errorbar(df[col], y + offs, xerr=xerr, fmt="none", ecolor=TEXT, elinewidth=1, capsize=0)
+        ends = df[col].to_numpy(float) + (xerr[1] if xerr is not None else 0)
+        for yi, v, end in zip(y + offs, df[col], ends):
+            ax.text(end + 0.01, yi, f"{v:.0%}", va="center", fontsize=7, color=TEXT_2)
     ax.set_yticks(y, df["label"], color=TEXT)
     ax.invert_yaxis()
     ax.set_xlim(0, 1.08)
@@ -3901,7 +6158,93 @@ def plot_pipeline_accuracy(tables: Path, raw: Path, info: dict) -> Optional[plt.
     ax.set_title("Detector + identifier: accuracy on the test scenes", pad=24)
     frames = int(df["frames"].max())
     cards = int(df["cards"].max())
-    subtitle(fig, f"{frames:,} scenes, {cards:,} labelled cards. End-to-end Top-1 counts a missed card as wrong.")
+    bars = (" Black lines: 95% range (resampling whole scenes)."
+            if error_extent(df, "e2e_top1") is not None else "")
+    subtitle(fig, f"{frames:,} scenes, {cards:,} labelled cards. End-to-end Top-1 counts a missed card "
+                  f"as wrong.{bars}")
+    return fig
+
+
+def _pipelines_with(tables: Path, col: str) -> Optional[pd.DataFrame]:
+    """pipelines.csv with display labels, or None (with a note) if it lacks `col`."""
+    df = read_csv(tables / "pipelines.csv")
+    if df is None:
+        return None
+    if col not in df or df[col].isna().all():
+        print(f"  (no {col} in pipelines.csv: a run from before these columns; skipping)")
+        return None
+    df = df.assign(label=[pipeline_label(d, i) for d, i in zip(df["detector"], df["identifier"])])
+    return df.sort_values(["detector", "e2e_top1"], ascending=[False, False]).reset_index(drop=True)
+
+
+def plot_pipeline_by_size(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    df = _pipelines_with(tables, "found_top1_lt150")
+    if df is None:
+        return None
+    bands = _height_bands(df)
+    detectors = list(dict.fromkeys(df["detector"]))
+    idents = list(dict.fromkeys(df["identifier"]))
+    palette = [SERIES[1], SERIES[0], SERIES[3], SERIES[4], SERIES[6]]
+    color = {i: palette[k % len(palette)] for k, i in enumerate(idents)}
+    fig, axes = plt.subplots(1, len(detectors), figsize=(5.2 * len(detectors), 4.6), sharey=True,
+                             squeeze=False)
+    for ax, det in zip(axes[0], detectors):
+        sub = df[df["detector"] == det].reset_index(drop=True)
+        x = np.arange(len(bands))
+        w = 0.8 / max(len(sub), 1)
+        for k, (_, r) in enumerate(sub.iterrows()):
+            vals = [r[f"found_top1_{b}"] for b, _ in bands]
+            xs = x + (k - (len(sub) - 1) / 2) * w
+            ax.bar(xs, vals, width=w * 0.92, color=color[r["identifier"]], label=str(r["identifier"]))
+            _bar_labels(ax, xs, vals, fontsize=6.5)
+        scanned = [int(sub[f"found_{b}"].max()) for b, _ in bands]
+        ax.set_xticks(x, [f"{lab}\nn = {n:,}" for (_, lab), n in zip(bands, scanned)], fontsize=8, color=TEXT)
+        ax.set_xlabel("Card height in the frame (px)")
+        ax.set_ylim(0, 1.08)
+        ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+        ax.grid(axis="x", visible=False)
+        ax.set_title(det, fontsize=10)
+    axes[0][0].set_ylabel("Top-1 on found cards")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.0, 0.94), ncol=len(labels),
+               frameon=False)
+    fig.suptitle("Detector + identifier: Top-1 on found cards by card height", x=0.0, ha="left",
+                 fontsize=11, fontweight="bold", color=TEXT)
+    fig.tight_layout(rect=(0, 0, 1, 0.88))
+    subtitle(fig, "Card height: the labelled card's height in the frame. n = cards scanned (found and "
+                  "identified) in each band; Top-1 is over those. Bands: benchmark.yaml "
+                  "evaluation.card_height_bands_px. Numbers: pipelines.csv (found_top1_<band>, found_<band>).")
+    return fig
+
+
+def plot_pipeline_by_orientation(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    df = _pipelines_with(tables, "found_top1_turned")
+    if df is None:
+        return None
+    fig, ax = plt.subplots(figsize=(7.5, 0.62 * len(df) + 1.4))
+    y = np.arange(len(df))
+    h = 0.38
+    for k, (c, n_col, lab, colr) in enumerate([
+            ("found_top1_upright", "found_upright", "Upright crop", SERIES[2]),
+            ("found_top1_turned", "found_turned", "Turned crop (almost all 180\u00b0)", SERIES[7])]):
+        ys = y + (k - 0.5) * h
+        ax.barh(ys, df[c], height=h * 0.92, color=colr, label=lab)
+        for yi, v, n in zip(ys, df[c], df[n_col]):
+            ax.text((v if v == v else 0) + 0.012, yi, f"{v:.0%}   n = {int(n):,}", va="center",
+                    fontsize=7, color=TEXT_2)
+    ax.set_yticks(y, df["label"], color=TEXT)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1.15)
+    ax.set_xticks([0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    ax.grid(axis="y", visible=False)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.2)
+    ax.set_title("Detector + identifier: Top-1 on found cards by crop orientation", pad=24)
+    share = df.groupby("detector")["upright_share"].first()
+    subtitle(fig, "How the detector's crop is turned against the printed card ("
+                  + ", ".join(f"{d}: {v:.0%} upright" for d, v in share.items())
+                  + "). n = found cards in each group. Numbers: pipelines.csv "
+                    "(found_top1_upright / _turned, found_upright / _turned).")
     return fig
 
 
@@ -4005,14 +6348,117 @@ def plot_startup(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
     return fig
 
 
+STAGES = [("interpreter_ms", "Python start"), ("import_ms", "Shared imports (torch, OpenCV)"),
+          ("device_init_ms", "GPU setup"), ("db_ms", "Card catalog"),
+          ("load_ms", "Model load (own imports, weights, index)"), ("first_call_ms", "Cold first call")]
+
+
+def cold_summary(tables: Path) -> Optional[tuple]:
+    """(04b's startup_cold_summary.csv, its run info): this run's folder, else the newest one."""
+    found = [tables] if (tables / "startup_cold_summary.csv").exists() else sorted(
+        (p for p in tables.parent.glob("*") if (p / "startup_cold_summary.csv").exists()),
+        key=lambda p: p.stat().st_mtime)[-1:]
+    if not found:
+        print("  (no 04b run (startup_cold_summary.csv) found; skipping)")
+        return None
+    folder = found[0]
+    meta_path = folder / "startup_cold.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    meta.setdefault("run_name", folder.name)
+    return pd.read_csv(folder / "startup_cold_summary.csv"), meta
+
+
+def model_label(model: str, kind: str, device: str) -> str:
+    where = DEVICE_LABEL.get(str(device).split(":")[0], str(device))
+    return f"{model} ({'detector, ' if kind == 'detector' else ''}{where})"
+
+
+def plot_startup_cold(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    found = cold_summary(tables)
+    if found is None:
+        return None
+    df, meta = found
+    df = df.sort_values("process_ms").reset_index(drop=True)
+    y = np.arange(len(df))
+    fig, ax = plt.subplots(figsize=(8.5, 0.45 * len(df) + 1.9))
+    left = np.zeros(len(df))
+    for k, (col, lab) in enumerate(STAGES):
+        vals = df[col].fillna(0).to_numpy(float) if col in df else np.zeros(len(df))
+        ax.barh(y, vals, left=left, height=0.6, color=SERIES[k], edgecolor=SURFACE, linewidth=2, label=lab)
+        left += vals
+    for yi, r in df.iterrows():
+        note = f"{r['process_ms'] / 1000:.1f} s"
+        if pd.notna(r.get("breakeven_cards")):
+            note += f" · GPU pays off after {r['breakeven_cards']:.0f} cards"
+        ax.text(left[yi] + left.max() * 0.01, yi, note, va="center", fontsize=7.5, color=TEXT_2)
+    ax.set_yticks(y, [model_label(m, k, d) for m, k, d in zip(df["model"], df["kind"], df["device"])],
+                  color=TEXT)
+    ax.invert_yaxis()
+    ax.set_xlim(0, left.max() * 1.45)
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v / 1000:g} s"))
+    ax.grid(axis="y", visible=False)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=3, borderaxespad=0.2)
+    ax.set_xlabel("Median time from process start to first result")
+    ax.set_title("Cold start-up: what a user waits for, per model", pad=36)
+    hw = meta.get("hardware", {})
+    note = ", ".join(p for p in (hw.get("gpu_name"), hw.get("os")) if p)
+    subtitle(fig, f"Each model in its own fresh process, median of {int(df['n'].max())} runs, "
+                  f"disk cache: {meta.get('cache', 'unknown')}. Pays-off = cards after which the GPU's "
+                  f"slower start is won back. {meta['run_name']}: {note}. Numbers: startup_cold_summary.csv.")
+    return fig
+
+
+def plot_memory_cold(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    found = cold_summary(tables)
+    if found is None:
+        return None
+    df, meta = found
+    df = df.sort_values("ram_model_mb").reset_index(drop=True)
+    series = [("ram_model_mb", "RAM the model adds"), ("gpu_peak_mb", "Peak GPU memory")]
+    series = [(c, lab) for c, lab in series if c in df and df[c].notna().any()]
+    y = np.arange(len(df))
+    h = 0.36 if len(series) > 1 else 0.6
+    fig, ax = plt.subplots(figsize=(7.5, 0.5 * len(df) + 1.6))
+    for k, (col, lab) in enumerate(series):
+        offs = (k - (len(series) - 1) / 2) * (h + 0.04)
+        vals = df[col].to_numpy(float)
+        ax.barh(y + offs, np.nan_to_num(vals), height=h, color=SERIES[k], edgecolor=SURFACE,
+                linewidth=2, label=lab)
+        for yi, v in zip(y + offs, vals):
+            if pd.notna(v):
+                ax.text(v + np.nanmax(df[[c for c, _ in series]].to_numpy()) * 0.01, yi, f"{v:,.0f} MiB",
+                        va="center", fontsize=7, color=TEXT_2)
+    ax.set_yticks(y, [model_label(m, k, d) for m, k, d in zip(df["model"], df["kind"], df["device"])],
+                  color=TEXT)
+    ax.invert_yaxis()
+    ax.set_xlim(0, np.nanmax(df[[c for c, _ in series]].to_numpy()) * 1.25)
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:,.0f} MiB"))
+    ax.grid(axis="y", visible=False)
+    ax.legend(loc="lower right")
+    ax.set_title("Memory per model")
+    subtitle(fig, "RAM the model adds = resident memory after its warm calls minus before it loaded (shared "
+                  "imports excluded). GPU memory only for models on the GPU. "
+                  f"{meta['run_name']}. Numbers: startup_cold_summary.csv.")
+    return fig
+
+
 CHARTS: Dict[str, Callable[[Path, Path, dict], Optional[plt.Figure]]] = {
     "identifier_accuracy_vs_latency": plot_accuracy_vs_latency,
     "identifier_latency_spread": plot_latency_spread,
+    "identifier_top1_vs_top5": plot_top1_vs_top5,
     "sweeps_top1": plot_sweeps,
+    "sweeps_top5": plot_sweeps_top5,
+    "corruption_effects": plot_corruption_effects,
+    "exhaustive_vs_shortlist": plot_exhaustive,
+    "shortlist_misses": plot_shortlist_misses,
     "pipeline_accuracy": plot_pipeline_accuracy,
+    "pipeline_accuracy_by_size": plot_pipeline_by_size,
+    "pipeline_accuracy_by_orientation": plot_pipeline_by_orientation,
     "pipeline_latency_breakdown": plot_pipeline_latency,
     "pipeline_latency_vs_cards": plot_latency_vs_cards,
     "startup": plot_startup,
+    "startup_cold": plot_startup_cold,
+    "memory_cold": plot_memory_cold,
 }
 
 
@@ -4036,9 +6482,11 @@ def hardware_note(info: dict) -> str:
 
 
 def latest_run(tables_root: Path) -> str:
-    runs = [p for p in tables_root.iterdir() if p.is_dir() and any(p.glob("*.csv"))] if tables_root.exists() else []
+    """The newest 04a run (it writes run.json); a 04b-only folder only if there is no 04a run."""
+    folders = [p for p in tables_root.iterdir() if p.is_dir()] if tables_root.exists() else []
+    runs = [p for p in folders if (p / "run.json").exists()] or [p for p in folders if any(p.glob("*.csv"))]
     if not runs:
-        raise SystemExit(f"No summarized runs in {tables_root}. Run scripts/04_run_benchmark.py first.")
+        raise SystemExit(f"No summarized runs in {tables_root}. Run scripts/04a_run_benchmark.py first.")
     return max(runs, key=lambda p: p.stat().st_mtime).name
 
 
@@ -4061,7 +6509,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     raw = cfg.path("evaluation", "raw_logs_dir") / run
     if not tables.is_dir():
         raise SystemExit(f"{tables} does not exist. Summarize the run with "
-                         f"`python scripts/04_run_benchmark.py --run-name {run} --summarize-only`.")
+                         f"`python scripts/04a_run_benchmark.py --run-name {run} --summarize-only`.")
     out = args.out_dir or cfg.path("evaluation", "figures_dir") / run
     out.mkdir(parents=True, exist_ok=True)
     info_path = tables / "run.json"
@@ -4184,7 +6632,7 @@ def ensure_single_libomp() -> None:
 ### `src/detection/__init__.py`
 
 ```python
-[Empty file]
+
 ```
 
 ### `src/detection/base.py`
@@ -4782,7 +7230,7 @@ class YOLOOBBDetector(BaseDetector):
 ### `src/evaluation/__init__.py`
 
 ```python
-[Empty file]
+
 ```
 
 ### `src/evaluation/harness.py`
@@ -4828,16 +7276,35 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence,
-                    Tuple, Union)
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import cv2
 import numpy as np
 import pandas as pd
 
 from src.detection.base import BaseDetector, DetectedCard
-from src.evaluation.metrics import (MATCH_IOU, match_detections, name_rank, peak_memory_mb,
-                                    rank_of, reset_peak_memory)
+from src.evaluation.metrics import (
+    MATCH_IOU,
+    card_height_px,
+    crop_rotation,
+    match_detections,
+    name_rank,
+    peak_memory_mb,
+    rank_of,
+    reset_peak_memory,
+)
 from src.identification.base import BaseIdentifier, IdentificationResult
 from src.utils.config import ProjectConfig, get_config
 from src.utils.corruptions import Corruptor
@@ -5068,7 +7535,7 @@ class RunResult:
     def cards_df(self) -> pd.DataFrame:
         df = pd.DataFrame(self.cards)
         # Nullable ints: an empty id would otherwise turn the column to floats (2071.0)
-        for col in ("true_id", "top1_id", "gt_index"):
+        for col in ("true_id", "top1_id", "gt_index", "orientation"):
             if col in df:
                 df[col] = df[col].astype("Int64")
         return df
@@ -5129,6 +7596,7 @@ class Harness:
                 result, error = IdentificationResult(), f"{type(exc).__name__}: {exc}"
         predicted = [int(p) for p in result.predicted_ids]
         true_name = self._name(true_id)
+        shortlist = result.metadata.get("shortlist")  # sift / orb in shortlist mode only
         return {
             "true_id": true_id,
             "true_name": true_name,
@@ -5140,6 +7608,7 @@ class Harness:
             "confident": bool(result.metadata.get("confident", False)),
             "rank": rank_of(predicted, true_id),
             "name_rank": name_rank([self._name(p) for p in predicted], true_name),
+            "shortlist_rank": rank_of(shortlist, true_id) if shortlist is not None else None,
             "identify_ms": t.ms,
             "error": error,
         }
@@ -5276,7 +7745,14 @@ class Harness:
                 row = {**base, "gt_index": g, "matched": g is not None, "iou": iou,
                        "det_confidence": det.confidence,
                        "visible_fraction": (float((det.visible_mask > 0).mean())
-                                            if det.visible_mask is not None else 1.0)}
+                                            if det.visible_mask is not None else 1.0),
+                       # the labelled card's height in the frame, and how the crop is turned
+                       # against the printed card (0 upright, 2 upside down; 02b's quads are
+                       # stored as printed)
+                       "card_height_px": (card_height_px(scene.cards[g].quad)
+                                          if g is not None else None),
+                       "orientation": (crop_rotation(det.quad_points, scene.cards[g].quad)
+                                       if g is not None else None)}
                 if identifier is not None:
                     row.update(self._identify_row(identifier, det.rectified_crop, true_id, timer))
                     identify_total += row["identify_ms"]
@@ -5293,6 +7769,7 @@ class Harness:
                     continue
                 card_rows.append({**base, "gt_index": g, "matched": False, "iou": float("nan"),
                                   "det_confidence": None, "visible_fraction": None,
+                                  "card_height_px": card_height_px(card.quad), "orientation": None,
                                   "true_id": card.true_id, "true_name": self._name(card.true_id),
                                   "pred_ids": "", "scores": "", "top1_id": None,
                                   "top1_name": None, "top1_score": None, "confident": False,
@@ -5337,7 +7814,7 @@ class Harness:
             todo = [src for src in sources if not (skip and skip(name, src))]
             if not todo:
                 continue
-            identifier, load_ms = build_timed(lambda: build_identifier(name, self.db, self.cfg))
+            identifier, load_ms = build_timed(functools.partial(build_identifier, name, self.db, self.cfg))
             device = model_device(identifier)
             startup: Dict[str, float] = {"load_ms": load_ms}
             try:
@@ -5370,11 +7847,11 @@ class Harness:
             todo = [i for i in identifier_names if not (skip and skip(det_name, i))]
             if not todo:
                 continue
-            detector, det_load_ms = build_timed(lambda: build_detector(det_name, self.cfg))
+            detector, det_load_ms = build_timed(functools.partial(build_detector, det_name, self.cfg))
             det_startup: Dict[str, float] = {"detector_load_ms": det_load_ms}
             for id_name in todo:
                 identifier, id_load_ms = (build_timed(
-                    lambda: build_identifier(id_name, self.db, self.cfg))
+                    functools.partial(build_identifier, id_name, self.db, self.cfg))
                     if id_name else (None, None))
                 device = model_device(identifier) if identifier else None
                 startup = dict(det_startup)
@@ -5401,8 +7878,8 @@ class Harness:
 ### `src/evaluation/metrics.py`
 
 ```python
-"""Scoring for the benchmark: Top-k accuracy, confidence calibration, detector matching,
-latency and GPU memory.
+"""Scoring for the benchmark: Top-k accuracy, confidence calibration, confidence thresholds,
+accuracy per corruption, detector matching, bootstrap error bars, latency and GPU memory.
 
 The harness (src/evaluation/harness.py) logs raw rows; everything here turns them into numbers.
 Accuracy is counted two ways, since reprints share a name (and often the art):
@@ -5418,7 +7895,8 @@ if __name__ == "__main__":  # library module: import it, don't run it
     raise SystemExit("src/evaluation/metrics.py is a library module and can't be run on its own. "
                      "Import it (from src.evaluation.metrics import ...) or run a script in scripts/.")
 
-from typing import Dict, List, Optional, Sequence, Tuple
+import functools
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -5427,6 +7905,57 @@ import pandas as pd
 from src.utils.timer import latency_stats
 
 MATCH_IOU = 0.5  # polygon IoU for a detection to count as finding a labelled card
+BOOTSTRAP_SAMPLES = 1000  # resamples behind every *_lo / *_hi error bar
+CI_LEVEL = 0.95           # error bars cover the middle 95% of resampled results
+
+
+# ==============================================================================
+# Error bars
+# ==============================================================================
+
+def bootstrap_ci(stat: Callable[[np.ndarray], object], n: int,
+                 clusters: Optional[Sequence] = None, n_boot: int = BOOTSTRAP_SAMPLES,
+                 level: float = CI_LEVEL, seed: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+    """Percentile bootstrap: (lo, hi) of stat over n_boot resamples of the n rows.
+
+    stat gets an array of row indices (with repeats) and returns a number or a 1-D array.
+    clusters: one label per row; whole clusters are resampled together, for rows that aren't
+    independent (e.g. every card of one scene). The seed is fixed, so tables are reproducible.
+    """
+    if n == 0:
+        return np.array(np.nan), np.array(np.nan)
+    rng = np.random.default_rng(seed)
+    if clusters is None:
+        draws = (rng.integers(0, n, n) for _ in range(n_boot))
+    else:
+        labels = pd.Series(np.asarray(clusters))
+        groups = [np.asarray(ix) for ix in labels.groupby(labels, sort=False).indices.values()]
+        k = len(groups)
+        draws = (np.concatenate([groups[g] for g in rng.integers(0, k, k)]) for _ in range(n_boot))
+    values = np.array([np.asarray(stat(ix), dtype=np.float64) for ix in draws])
+    tail = (1 - level) / 2 * 100
+    with np.errstate(invalid="ignore"):
+        lo, hi = np.nanpercentile(values, [tail, 100 - tail], axis=0)
+    return lo, hi
+
+
+def mean_ci(values: np.ndarray, clusters: Optional[Sequence] = None) -> Tuple[float, float]:
+    """Error bar of the mean of `values` (e.g. 0/1 correct flags)."""
+    values = np.asarray(values, dtype=np.float64)
+    lo, hi = bootstrap_ci(lambda ix: values[ix].mean(), len(values), clusters)
+    return float(lo), float(hi)
+
+
+def ratio_ci(num: np.ndarray, den: np.ndarray) -> Tuple[float, float]:
+    """Error bar of sum(num) / sum(den) over rows (e.g. matched / labelled cards per frame)."""
+    num, den = np.asarray(num, np.float64), np.asarray(den, np.float64)
+
+    def stat(ix: np.ndarray) -> float:
+        d = den[ix].sum()
+        return num[ix].sum() / d if d else np.nan
+
+    lo, hi = bootstrap_ci(stat, len(num))
+    return float(lo), float(hi)
 
 
 # ==============================================================================
@@ -5484,11 +8013,18 @@ def confidence_stats(confident: pd.Series, correct: pd.Series) -> Dict[str, floa
 
 def identification_summary(cards: pd.DataFrame, group_by: Sequence[str] = ("pipeline",),
                            top_k: Sequence[int] = (1, 5),
-                           latency_column: str = "identify_ms") -> pd.DataFrame:
+                           latency_column: str = "identify_ms",
+                           ci: bool = False, cluster: Optional[str] = None) -> pd.DataFrame:
     """One row per group: Top-k accuracy by id and by name, confidence calibration and latency.
 
-    Rows without a true card (false-positive detections) are left out of accuracy; they are
-    negatives and only feed `fp_confident`, the share of them an identifier wrongly calls confident.
+    Rows without a true card (detections that matched no labelled card) are left out of
+    accuracy; they are negatives and only feed `fp_confident`, the share of them an identifier
+    wrongly calls confident. With a `shortlist_rank` column (sift / orb in shortlist mode),
+    `shortlist_recall` is the share of labelled rows whose true card made the shortlist.
+
+    ci adds bootstrap error bars: top1_lo / top1_hi, top5_lo / top5_hi (with 5 in top_k) and
+    name_top1_lo / name_top1_hi. cluster
+    names a column whose rows are resampled together (e.g. "sample" = the scene, for pipelines).
     """
     rows = []
     for key, group in cards.groupby(list(group_by), dropna=False, sort=True):
@@ -5504,6 +8040,18 @@ def identification_summary(cards: pd.DataFrame, group_by: Sequence[str] = ("pipe
         for k in top_k:
             row[f"name_top{k}"] = topk_accuracy(names, k)
         row.update(confidence_stats(labelled["confident"], ranks == 0))
+        if ci:
+            groups = labelled[cluster].to_numpy() if cluster else None
+            row["top1_lo"], row["top1_hi"] = mean_ci((ranks == 0).to_numpy(), groups)
+            if 5 in top_k:
+                row["top5_lo"], row["top5_hi"] = mean_ci(((ranks >= 0) & (ranks < 5)).to_numpy(), groups)
+            row["name_top1_lo"], row["name_top1_hi"] = mean_ci((names == 0).to_numpy(), groups)
+        if "shortlist_rank" in labelled and labelled["shortlist_rank"].notna().any():
+            shortlisted = pd.to_numeric(labelled["shortlist_rank"], errors="coerce").fillna(-1) >= 0
+            row["shortlist_recall"] = float(shortlisted.mean())
+            # Wrong Top-1s, split by where the true card was lost
+            row["miss_not_shortlisted"] = float(((ranks != 0) & ~shortlisted).mean())
+            row["miss_after_shortlist"] = float(((ranks != 0) & shortlisted).mean())
         row["n_negatives"] = len(negatives)
         row["fp_confident"] = (float(negatives["confident"].fillna(False).astype(bool).mean())
                                if len(negatives) else float("nan"))
@@ -5513,6 +8061,115 @@ def identification_summary(cards: pd.DataFrame, group_by: Sequence[str] = ("pipe
                         "fps": stats["fps"]})
         rows.append(row)
     return pd.DataFrame(rows)
+
+
+# ==============================================================================
+# Per corruption (03c crops each carry a random mix of corruptions)
+# ==============================================================================
+
+NO_CORRUPTION = "(none)"  # corruption-table row for crops that drew no corruption at all
+
+
+def _sigmoid(z: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
+
+
+def logistic_fit(X: np.ndarray, y: np.ndarray, ridge: float = 1e-3,
+                 max_iter: int = 100, tol: float = 1e-8) -> np.ndarray:
+    """Logistic regression coefficients by Newton's method (column 0 of X is the intercept).
+
+    A small L2 penalty on the non-intercept coefficients keeps the fit finite when a flag
+    perfectly separates right from wrong (e.g. a rare corruption whose few crops all pass).
+    """
+    X, y = np.asarray(X, np.float64), np.asarray(y, np.float64)
+    beta = np.zeros(X.shape[1])
+    penalty = np.full(X.shape[1], ridge)
+    penalty[0] = 0.0
+    for _ in range(max_iter):
+        p = _sigmoid(X @ beta)
+        grad = X.T @ (y - p) - penalty * beta
+        hess = (X * (p * (1 - p))[:, None]).T @ X + np.diag(penalty)
+        step = np.linalg.solve(hess, grad)
+        beta += step
+        if np.max(np.abs(step)) < tol:
+            break
+    return beta
+
+
+def _adjusted_effects(X: np.ndarray, beta: np.ndarray) -> np.ndarray:
+    """Average change in P(right) when each flag (X columns 1..) is switched on vs. off."""
+    out = np.empty(X.shape[1] - 1)
+    for j in range(1, X.shape[1]):
+        on, off = X.copy(), X.copy()
+        on[:, j], off[:, j] = 1.0, 0.0
+        out[j - 1] = (_sigmoid(on @ beta) - _sigmoid(off @ beta)).mean()
+    return out
+
+
+def _refit_effects(X: np.ndarray, y: np.ndarray, ix: np.ndarray) -> np.ndarray:
+    """_adjusted_effects refitted on resampled rows ix (one bootstrap draw)."""
+    return _adjusted_effects(X[ix], logistic_fit(X[ix], y[ix]))
+
+
+def corruption_summary(cards: pd.DataFrame, group_by: Sequence[str] = ("identifier",),
+                       corruption_column: str = "corruptions") -> pd.DataFrame:
+    """Top-1 (by id) per corruption, raw and adjusted for the other corruptions on the crop.
+
+    `cards` holds labelled identifier rows plus `corruption_column`: each crop's corruptions
+    joined with "+" (03c's labels.csv), empty for a clean crop. Per group and corruption:
+
+      * n_with / top1_with, n_without / top1_without: crops that have / lack the corruption.
+        raw_diff = top1_with - top1_without; confounded, since crops carry several at once.
+      * adjusted_effect: one logistic regression of Top-1 on every corruption flag, so each
+        corruption is held apart from the others. The average change in Top-1 probability
+        across all crops when that flag is switched on vs. off (e.g. -0.12 = 12 points worse).
+      * odds_ratio: exp(coefficient); below 1 means the corruption hurts.
+
+    A NO_CORRUPTION row gives Top-1 on clean crops (n_with = how many drew nothing).
+    """
+    labelled = cards[cards["true_id"].notna()]
+    rows: List[Dict[str, object]] = []
+    for key, group in labelled.groupby(list(group_by), dropna=False, sort=True):
+        key = key if isinstance(key, tuple) else (key,)
+        sets = [frozenset(c for c in str(v).split("+") if c) if isinstance(v, str) else frozenset()
+                for v in group[corruption_column]]
+        kinds = sorted(set().union(*sets)) if sets else []
+        correct = (_rank_column(group, "rank") == 0).to_numpy()
+        names = (_rank_column(group, "name_rank") == 0).to_numpy()
+        flags = np.array([[k in s for k in kinds] for s in sets], dtype=np.float64).reshape(len(sets), len(kinds))
+        X = np.column_stack([np.ones(len(sets)), flags])
+        beta = logistic_fit(X, correct) if len(sets) else np.zeros(1)
+
+        effect_lo, effect_hi = (bootstrap_ci(functools.partial(_refit_effects, X, correct), len(sets))
+                                if kinds and len(sets)
+                                else (np.full(len(kinds), np.nan), np.full(len(kinds), np.nan)))
+
+        base = dict(zip(group_by, key))
+        clean = np.array([not s for s in sets], dtype=bool)
+        rows.append({**base, "corruption": NO_CORRUPTION, "n_with": int(clean.sum()),
+                     "top1_with": float(correct[clean].mean()) if clean.any() else float("nan"),
+                     "name_top1_with": float(names[clean].mean()) if clean.any() else float("nan")})
+        for j, kind in enumerate(kinds):
+            has = flags[:, j].astype(bool)
+            on, off = X.copy(), X.copy()
+            on[:, j + 1], off[:, j + 1] = 1.0, 0.0
+            top1_with = float(correct[has].mean()) if has.any() else float("nan")
+            top1_without = float(correct[~has].mean()) if (~has).any() else float("nan")
+            rows.append({**base, "corruption": kind,
+                         "n_with": int(has.sum()), "n_without": int((~has).sum()),
+                         "top1_with": top1_with, "top1_without": top1_without,
+                         "raw_diff": top1_with - top1_without,
+                         "adjusted_effect": float((_sigmoid(on @ beta) - _sigmoid(off @ beta)).mean()),
+                         "adjusted_effect_lo": float(effect_lo[j]),
+                         "adjusted_effect_hi": float(effect_hi[j]),
+                         "odds_ratio": float(np.exp(beta[j + 1])),
+                         "name_top1_with": float(names[has].mean()) if has.any() else float("nan"),
+                         "name_top1_without": float(names[~has].mean()) if (~has).any() else float("nan")})
+    cols = list(group_by) + ["corruption", "n_with", "n_without", "top1_with", "top1_without",
+                             "raw_diff", "adjusted_effect", "adjusted_effect_lo",
+                             "adjusted_effect_hi", "odds_ratio", "name_top1_with",
+                             "name_top1_without"]
+    return pd.DataFrame(rows, columns=cols).astype({"n_with": "Int64", "n_without": "Int64"})
 
 
 # ==============================================================================
@@ -5545,10 +8202,87 @@ def match_detections(preds: Sequence[np.ndarray], gts: Sequence[np.ndarray],
     return pairs
 
 
+def card_height_px(quad: np.ndarray) -> float:
+    """A labelled card's height in the frame (px): the mean of its two long edges.
+
+    quad is the card's outline; the long edges are taken whatever the corner order, so a card
+    lying sideways still reports its printed height."""
+    q = np.asarray(quad, np.float32).reshape(4, 2)
+    edges = np.linalg.norm(q - np.roll(q, -1, axis=0), axis=1)  # 0-1, 1-2, 2-3, 3-0
+    pair_a, pair_b = (edges[0] + edges[2]) / 2, (edges[1] + edges[3]) / 2
+    return float(max(pair_a, pair_b))
+
+
+def crop_rotation(crop_quad: np.ndarray, printed_quad: np.ndarray) -> int:
+    """How a detector's crop is turned relative to the printed card, in clockwise quarter turns.
+
+    crop_quad: the frame corners that map to the crop's [TL, TR, BR, BL] (DetectedCard.quad_points).
+    printed_quad: the labelled card's corners as printed, [TL, TR, BR, BL] (02b's scene manifest).
+    0 = upright; 2 = upside down; 1 / 3 = a quarter turn. The crop's top-left corner is matched
+    to the nearest printed corner.
+    """
+    crop_tl = np.asarray(crop_quad, np.float32).reshape(4, 2)[0]
+    printed = np.asarray(printed_quad, np.float32).reshape(4, 2)
+    return int(np.argmin(np.linalg.norm(printed - crop_tl, axis=1)))
+
+
+def _band_label(lo: Optional[float], hi: Optional[float]) -> str:
+    if lo is None:
+        return f"lt{hi:g}"
+    return f"ge{lo:g}" if hi is None else f"{lo:g}_{hi:g}"
+
+
+def height_bands(edges: Sequence[float]) -> List[Tuple[str, Optional[float], Optional[float]]]:
+    """(label, lo, hi) per card-height band from sorted edges: [150, 190, 300] gives
+    lt150, 150_190, 190_300, ge300 (lo inclusive, hi exclusive)."""
+    bounds = [None, *sorted(float(e) for e in edges), None]
+    return [(_band_label(lo, hi), lo, hi) for lo, hi in zip(bounds[:-1], bounds[1:])]
+
+
+def size_orientation_summary(cards: pd.DataFrame, edges: Sequence[float]) -> Dict[str, float]:
+    """Pipeline accuracy split by card height in the frame and by crop orientation.
+
+    cards: one pipeline's card rows, with card_height_px (every labelled card) and orientation
+    (cards the detector found). Per height band: cards_<band> (labelled cards in it),
+    found_<band> (of those, found and identified), e2e_top1_<band> (found and named right, over
+    the band's labelled cards) and found_top1_<band> (named right, over the found ones).
+    Orientation, over found cards: upright_share, and Top-1 on upright and on turned crops.
+    """
+    out: Dict[str, float] = {}
+    labelled = cards[cards["true_id"].notna()]
+    if "card_height_px" not in labelled or labelled["card_height_px"].isna().all():
+        return out
+    height = pd.to_numeric(labelled["card_height_px"], errors="coerce")
+    right = _rank_column(labelled, "rank") == 0
+    found = labelled["matched"].fillna(False).astype(bool)
+    for label, lo, hi in height_bands(edges):
+        band = height.notna()
+        if lo is not None:
+            band &= height >= lo
+        if hi is not None:
+            band &= height < hi
+        n, n_found = int(band.sum()), int((band & found).sum())
+        out[f"cards_{label}"] = n
+        out[f"found_{label}"] = n_found
+        out[f"e2e_top1_{label}"] = float((band & right).sum() / n) if n else float("nan")
+        out[f"found_top1_{label}"] = float((band & found & right).sum() / n_found) if n_found else float("nan")
+    if "orientation" in labelled and labelled["orientation"].notna().any():
+        turns = pd.to_numeric(labelled["orientation"], errors="coerce")
+        known = found & turns.notna()
+        upright, turned = known & (turns == 0), known & (turns != 0)
+        out["found_upright"] = int(upright.sum())
+        out["found_turned"] = int(turned.sum())
+        out["upright_share"] = float(upright.sum() / known.sum()) if known.any() else float("nan")
+        out["found_top1_upright"] = float((upright & right).sum() / upright.sum()) if upright.any() else float("nan")
+        out["found_top1_turned"] = float((turned & right).sum() / turned.sum()) if turned.any() else float("nan")
+    return out
+
+
 def detection_summary(frames: pd.DataFrame, cards: pd.DataFrame,
-                      group_by: Sequence[str] = ("detector",)) -> pd.DataFrame:
+                      group_by: Sequence[str] = ("detector",), ci: bool = False) -> pd.DataFrame:
     """One row per group: precision, recall, mean IoU of found cards, false detections on
-    card-free scenes, and detector latency per frame."""
+    card-free scenes, and detector latency per frame. ci adds bootstrap error bars on precision
+    and recall, resampling whole frames."""
     rows = []
     for key, group in frames.groupby(list(group_by), dropna=False, sort=True):
         key = key if isinstance(key, tuple) else (key,)
@@ -5573,6 +8307,9 @@ def detection_summary(frames: pd.DataFrame, cards: pd.DataFrame,
             "p95_ms": stats["p95_ms"],
             "fps": stats["fps"],
         })
+        if ci:
+            row["precision_lo"], row["precision_hi"] = ratio_ci(group["n_matched"], group["n_det"])
+            row["recall_lo"], row["recall_hi"] = ratio_ci(group["n_matched"], group["n_gt"])
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -5610,7 +8347,7 @@ def peak_memory_mb(device=None) -> Optional[float]:
 ### `src/identification/__init__.py`
 
 ```python
-[Empty file]
+
 ```
 
 ### `src/identification/base.py`
@@ -5918,6 +8655,9 @@ class FeatureIdentifier(BaseIdentifier):
         })
         if self.search == "shortlist":
             metadata["votes"] = [int(votes[v[2]]) for v in verified]
+            # Every card that reached verification, most votes first: lets the benchmark tell a
+            # miss the shortlist caused from one RANSAC caused (shortlist_rank / shortlist_recall)
+            metadata["shortlist"] = [int(self.reference_ids[pos]) for pos in candidates]
         return IdentificationResult(
             predicted_ids=[self.reference_ids[pos] for _, _, pos in verified],
             scores=[min(1.0, inliers / self.FULL_SCORE_INLIERS) for inliers, _, _ in verified],
@@ -5950,7 +8690,7 @@ from __future__ import annotations
 import json
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import cv2
 import faiss
@@ -6465,7 +9205,7 @@ class PHashIdentifier(BaseIdentifier):
 ### `src/utils/__init__.py`
 
 ```python
-[Empty file]
+
 ```
 
 ### `src/utils/config.py`
@@ -6583,8 +9323,8 @@ if __name__ == "__main__":  # library module: import it, don't run it
 
 import math
 import random
-from pathlib import Path
 from dataclasses import dataclass, fields, replace
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import cv2
@@ -7236,6 +9976,8 @@ import platform
 import warnings
 from typing import Any, ContextManager
 
+import psutil
+
 # Also set in src/__init__.py, which normally runs first; repeated here in case this module is
 # loaded on its own. It only takes effect if torch has not been imported yet.
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
@@ -7342,6 +10084,10 @@ def get_hardware_info(device: torch.device | None = None) -> dict[str, Any]:
         "cuda_available": torch.cuda.is_available(),
         "mps_available": bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
         "mps_fallback": mps_fallback_enabled(),
+        "cpu": platform.processor() or platform.machine(),
+        "cpu_cores_physical": psutil.cpu_count(logical=False),
+        "cpu_cores_logical": psutil.cpu_count(logical=True),
+        "ram_total_gb": round(psutil.virtual_memory().total / (1024**3), 1),
     }
 
     if active_device.type == "cuda" and torch.cuda.is_available():
@@ -7492,6 +10238,8 @@ from __future__ import annotations
 # PYTORCH_ENABLE_MPS_FALLBACK, which PyTorch only reads when it is first imported, and on macOS
 # links faiss's OpenMP runtime to torch's, which must happen before faiss loads.
 import src  # noqa: F401  (keep above every other project / third-party import)
+
+# isort: split
 
 import json  # noqa: E402
 import sqlite3  # noqa: E402
@@ -7711,6 +10459,147 @@ def check_result() -> Callable[[IdentificationResult, CardDatabase, int], None]:
     return _check_result
 ```
 
+### `tests/test_classical.py`
+
+```python
+"""Verify the classical (contour) detector on synthetic frames: light cards on a dark table.
+
+Needs no data or models.
+
+    uv run pytest tests/test_classical.py
+"""
+from __future__ import annotations
+
+import src  # noqa: F401  (keep above every other project / third-party import)
+
+# isort: split
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+from src.detection.classical import ClassicalDetector  # noqa: E402
+from src.evaluation.metrics import polygon_iou  # noqa: E402
+from src.utils.config import load_project_config  # noqa: E402
+
+CFG = load_project_config()
+RECT = CFG.camera["rectification"]
+CROP_W, CROP_H = int(RECT["target_width"]), int(RECT["target_height"])
+ASPECT = float(RECT["card_aspect_ratio"])
+
+FRAME_W, FRAME_H = 1280, 720
+
+
+def card_quad(cx: float, cy: float, height: float = 300, angle: float = 0.0,
+              aspect: float = ASPECT) -> np.ndarray:
+    """Corners of a card-shaped rectangle centred at (cx, cy), rotated by `angle` degrees."""
+    return cv2.boxPoints(((cx, cy), (height * aspect, height), angle)).astype(np.float32)
+
+
+def scene(*quads: np.ndarray, size=(FRAME_W, FRAME_H)) -> np.ndarray:
+    frame = np.full((size[1], size[0], 3), 40, np.uint8)
+    for q in quads:
+        cv2.fillConvexPoly(frame, np.round(q).astype(np.int32), (215, 215, 215))
+    return frame
+
+
+@pytest.fixture(scope="module")
+def detector() -> ClassicalDetector:
+    return ClassicalDetector(CFG.camera, CFG.benchmark)
+
+
+@pytest.mark.parametrize("angle", [0.0, 20.0, -35.0])
+def test_finds_one_card_and_warps_it_upright(detector, angle) -> None:
+    quad = card_quad(640, 360, angle=angle)
+    cards = detector.detect_and_rectify(scene(quad))
+
+    assert len(cards) == 1
+    card = cards[0]
+    assert card.rectified_crop.shape == (CROP_H, CROP_W, 3)
+    assert card.quad_points.shape == (4, 2)
+    assert polygon_iou(card.quad_points, quad) > 0.9
+    # The card's own pixels fill the crop (no table showing)
+    assert card.rectified_crop[20:-20, 20:-20].mean() > 180
+    assert 0 < card.metadata["area_ratio"] < 1
+    assert card.metadata["rectangularity"] >= detector.min_rectangularity
+
+
+def test_finds_several_cards_largest_first(detector) -> None:
+    small, large = card_quad(300, 360, height=220), card_quad(900, 360, height=320)
+    cards = detector.detect_and_rectify(scene(small, large))
+
+    assert len(cards) == 2
+    assert polygon_iou(cards[0].quad_points, large) > 0.9
+    assert polygon_iou(cards[1].quad_points, small) > 0.9
+
+
+def test_sideways_card_is_turned_upright(detector) -> None:
+    # A card lying on its long side (exerted / location) still comes out portrait
+    quad = card_quad(640, 360, angle=90.0)
+    cards = detector.detect_and_rectify(scene(quad))
+    assert len(cards) == 1
+    assert cards[0].rectified_crop.shape == (CROP_H, CROP_W, 3)
+
+
+@pytest.mark.parametrize("frame", [None, np.zeros((0, 0, 3), np.uint8)])
+def test_empty_frame_returns_nothing(detector, frame) -> None:
+    assert detector.detect_and_rectify(frame) == []
+
+
+def test_blank_table_returns_nothing(detector) -> None:
+    assert detector.detect_and_rectify(scene()) == []
+
+
+def test_square_is_not_a_card(detector) -> None:
+    assert detector.detect_and_rectify(scene(card_quad(640, 360, aspect=1.0))) == []
+
+
+def test_speck_below_min_area_is_ignored(detector) -> None:
+    # ~0.2% of the frame, under min_contour_area_ratio (1%)
+    assert detector.detect_and_rectify(scene(card_quad(640, 360, height=50))) == []
+
+
+def test_near_full_frame_box_is_ignored(detector) -> None:
+    # A card-shaped box filling most of the image (the photo's own frame) is skipped
+    w, h = 520, 726
+    quad = card_quad(w / 2, h / 2, height=h - 4)
+    assert detector.detect_and_rectify(scene(quad, size=(w, h))) == []
+
+
+def test_detect_width_returns_full_resolution_quads(detector) -> None:
+    quad = card_quad(1300, 700, height=600, angle=15.0)
+    frame = scene(quad, size=(2560, 1440))
+    small = ClassicalDetector(CFG.camera, CFG.benchmark, detect_width=640)
+
+    full_cards = detector.detect_and_rectify(frame)
+    small_cards = small.detect_and_rectify(frame)
+
+    assert len(full_cards) == len(small_cards) == 1
+    assert polygon_iou(small_cards[0].quad_points, quad) > 0.9
+    assert small_cards[0].rectified_crop.shape == (CROP_H, CROP_W, 3)
+    x, y, w, h = small_cards[0].metadata["bbox"]
+    assert x + w > 1280 and y + h > 720  # bbox is in full-resolution pixels
+
+
+def test_edge_detection_returns_every_step_image(detector) -> None:
+    steps, cards = detector.edge_detection(scene(card_quad(640, 360)))
+    assert len(steps) == len(ClassicalDetector.STEP_NAMES)
+    assert all(s.shape[:2] == (FRAME_H, FRAME_W) for s in steps)
+    assert len(cards) == 1
+
+
+def test_overlapping_cards_get_masked(detector) -> None:
+    under, over = card_quad(560, 360), card_quad(700, 420)
+    frame = scene(under)
+    cv2.fillConvexPoly(frame, np.round(over).astype(np.int32), (90, 160, 230))
+    cards = detector.detect_and_rectify(frame)
+    # Whatever the detector finds, every card has gone through occlusion masking
+    assert cards
+    for card in cards:
+        assert card.visible_mask is not None
+        assert "visible_fraction" in card.metadata
+```
+
 ### `tests/test_corruptions.py`
 
 ```python
@@ -7723,8 +10612,13 @@ import numpy as np
 import pytest
 
 from src.utils.config import load_project_config
-from src.utils.corruptions import (OCCLUSION_KINDS, CorruptionSettings, Corruptor,
-                                   DegradeProfile, sweep_levels)
+from src.utils.corruptions import (
+    OCCLUSION_KINDS,
+    CorruptionSettings,
+    Corruptor,
+    DegradeProfile,
+    sweep_levels,
+)
 
 # The shared corruption.yaml values; tilt, covering and glare on, as for card crops (03c)
 SETTINGS = CorruptionSettings.load()
@@ -8326,7 +11220,8 @@ def test_clear_memory_none_uses_mps(monkeypatch, backend_calls):
 # ── get_hardware_info ────────────────────────────────────────────────────────
 
 BASE_KEYS = {"os", "python_version", "torch_version", "active_device", "cuda_available",
-             "mps_available", "mps_fallback"}
+             "mps_available", "mps_fallback", "cpu", "cpu_cores_physical", "cpu_cores_logical",
+             "ram_total_gb"}
 
 
 def test_hardware_info_cpu(monkeypatch):
@@ -8336,6 +11231,14 @@ def test_hardware_info_cpu(monkeypatch):
     assert info["active_device"] == "cpu"
     assert info["cuda_available"] is False and info["mps_available"] is False
     assert info["torch_version"] == torch.__version__
+
+
+def test_hardware_info_host_specs():
+    """CPU cores and total RAM come from psutil, for every device."""
+    info = get_hardware_info(torch.device("cpu"))
+    assert info["cpu"]
+    assert info["cpu_cores_logical"] >= (info["cpu_cores_physical"] or 1) >= 1
+    assert info["ram_total_gb"] > 0
 
 
 def test_hardware_info_defaults_to_get_device(monkeypatch):
@@ -8437,6 +11340,8 @@ from __future__ import annotations
 
 import src  # noqa: F401  (keep above every other project / third-party import)
 
+# isort: split
+
 import json  # noqa: E402
 import time  # noqa: E402
 
@@ -8446,9 +11351,22 @@ import pytest  # noqa: E402
 
 from src.detection.base import BaseDetector, DetectedCard  # noqa: E402
 from src.evaluation import harness as H  # noqa: E402
-from src.evaluation.metrics import (confidence_stats, detection_summary,  # noqa: E402
-                                    identification_summary, match_detections, name_rank,
-                                    polygon_iou, rank_of, topk_accuracy)
+from src.evaluation.metrics import (  # noqa: E402
+    NO_CORRUPTION,
+    bootstrap_ci,
+    card_height_px,
+    confidence_stats,
+    corruption_summary,
+    crop_rotation,
+    detection_summary,
+    identification_summary,
+    match_detections,
+    name_rank,
+    polygon_iou,
+    rank_of,
+    size_orientation_summary,
+    topk_accuracy,
+)
 from src.identification.base import BaseIdentifier, IdentificationResult  # noqa: E402
 from src.utils.db import CardRecord  # noqa: E402
 from src.utils.timer import StageTimer, latency_stats  # noqa: E402
@@ -8509,11 +11427,64 @@ def test_topk_and_confidence():
     assert stats == {"coverage": 0.5, "conf_precision": 0.5, "conf_recall": 0.5}
 
 
+def test_corruption_summary_separates_co_occurring_corruptions():
+    # Only occlusion hurts (90% -> 50% Top-1), but blur mostly appears alongside it, so blur's
+    # raw difference looks bad (-20 points) while its adjusted effect is ~0.
+    cells = [("occlusion+blur", 150, 75), ("occlusion", 50, 25), ("blur", 50, 45), ("", 150, 135)]
+    rows = []
+    for corruptions, n, n_right in cells:
+        rows += [{"identifier": "x", "true_id": 1, "rank": 0 if i < n_right else -1,
+                  "name_rank": 0, "corruptions": corruptions} for i in range(n)]
+    rows.append({"identifier": "x", "true_id": None, "rank": -1, "name_rank": -1,
+                 "corruptions": "occlusion"})  # a negative: left out like everywhere else
+    table = corruption_summary(pd.DataFrame(rows)).set_index("corruption")
+
+    assert table.loc[NO_CORRUPTION, "n_with"] == 150
+    assert table.loc[NO_CORRUPTION, "top1_with"] == pytest.approx(0.9)
+    blur, occ = table.loc["blur"], table.loc["occlusion"]
+    assert (blur["n_with"], blur["n_without"]) == (200, 200)
+    assert blur["top1_with"] == pytest.approx(0.6) and blur["top1_without"] == pytest.approx(0.8)
+    assert blur["raw_diff"] == pytest.approx(-0.2)
+    assert blur["adjusted_effect"] == pytest.approx(0.0, abs=1e-3)
+    assert blur["odds_ratio"] == pytest.approx(1.0, abs=1e-2)
+    assert occ["adjusted_effect"] == pytest.approx(-0.4, abs=1e-3)
+    assert occ["odds_ratio"] < 1
+
+
 def test_polygon_matching():
     assert polygon_iou(square(0), square(0)) == pytest.approx(1.0)
     assert polygon_iou(square(0), square(5)) == pytest.approx(50 / 150)
     pairs = match_detections([square(1), square(0), square(50)], [square(0)], 0.5)
     assert pairs == [(1, 0, pytest.approx(1.0))]  # best match only; each label used once
+
+
+def test_card_height_and_crop_rotation():
+    printed = np.array([[0, 0], [72, 0], [72, 100], [0, 100]], np.float32)  # TL, TR, BR, BL
+    assert card_height_px(printed) == pytest.approx(100)
+    assert card_height_px(np.roll(printed, 1, axis=0)) == pytest.approx(100)  # sideways order
+    assert crop_rotation(printed, printed) == 0
+    assert crop_rotation(np.roll(printed, -2, axis=0), printed) == 2  # crop TL = printed BR
+    assert crop_rotation(np.roll(printed, -1, axis=0), printed) == 1
+
+
+def test_size_orientation_summary_bands_and_turns():
+    cards = pd.DataFrame({
+        "true_id": [1, 1, 1, 1, 1, None],
+        "matched": [True, True, True, False, True, True],
+        "rank": [0, -1, 0, -1, 0, -1],
+        "card_height_px": [100, 140, 200, 210, 320, None],
+        "orientation": [0, 2, 0, None, 2, None],
+    })
+    out = size_orientation_summary(cards, [150, 190, 300])
+    assert out["cards_lt150"] == 2 and out["e2e_top1_lt150"] == pytest.approx(0.5)
+    assert out["cards_150_190"] == 0 and np.isnan(out["e2e_top1_150_190"])
+    assert out["cards_190_300"] == 2 and out["found_190_300"] == 1  # one card was never found
+    assert out["e2e_top1_190_300"] == pytest.approx(0.5) and out["found_top1_190_300"] == 1.0
+    assert out["cards_ge300"] == 1 and out["e2e_top1_ge300"] == 1.0
+    assert out["found_upright"] == 2 and out["found_turned"] == 2  # the false detection is left out
+    assert out["upright_share"] == pytest.approx(0.5)
+    assert out["found_top1_upright"] == 1.0 and out["found_top1_turned"] == pytest.approx(0.5)
+    assert size_orientation_summary(cards.drop(columns=["card_height_px", "orientation"]), [150]) == {}
 
 
 # ---- harness --------------------------------------------------------------------
@@ -8589,6 +11560,8 @@ def test_run_pipeline_rows(harness, tmp_path):
     assert list(labelled["rank"]) == [0, -1] and list(labelled["matched"]) == [True, False]
     assert cards["true_id"].isna().sum() == 1
     assert frames.loc[0, "n_gt"] == 2 and frames.loc[0, "n_det"] == 2 and frames.loc[0, "n_matched"] == 1
+    assert list(labelled["card_height_px"]) == [pytest.approx(20), pytest.approx(20)]  # missed cards too
+    assert labelled["orientation"].iloc[0] == 0 and pd.isna(labelled["orientation"].iloc[1])
     det = detection_summary(frames, cards)
     assert det.loc[0, "precision"] == 0.5 and det.loc[0, "recall"] == 0.5
 
@@ -8640,7 +11613,7 @@ def test_run_identifiers_loads_once_over_sources_and_skips(harness, monkeypatch)
     sources = {"plain": samples, "blur": samples, "done": samples}
     saved = []
     results = harness.run_identifiers(["color", "skipped"], sources, on_result=saved.append,
-                                      skip=lambda name, src: name == "skipped" or src == "done")
+                                      skip=lambda name, source: name == "skipped" or source == "done")
     assert builds == ["color"] and [r.meta["source"] for r in saved] == ["plain", "blur"]
     assert results == saved
     first, second = (r.meta["startup"] for r in results)
@@ -8663,6 +11636,92 @@ def test_run_pipelines_logs_detector_and_identifier_startup(harness, monkeypatch
     assert paired["detector_first_call_ms"] == alone["detector_first_call_ms"]
 
 
+def test_startup_script_model_lists_match_harness():
+    """04b keeps its own copy of the model names (importing the harness would load torch before
+    it starts timing); this keeps the copy in step."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "04b_measure_startup.py"
+    spec = importlib.util.spec_from_file_location("measure_startup", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    assert script.IDENTIFIERS == H.IDENTIFIERS
+    assert script.DETECTORS == H.DETECTORS
+    assert set(script.CPU_TWINS.values()) <= set(H.IDENTIFIERS)
+
+
+def test_exhaustive_table_compares_on_the_same_crops():
+    """The baseline only sees the first crops: the shortlist is cut down to those before comparing."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "04a_run_benchmark.py"
+    spec = importlib.util.spec_from_file_location("run_benchmark", path)
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+
+    def cards(identifier, ranks):
+        return pd.DataFrame({"identifier": identifier, "sample": [f"{i:05d}.jpg" for i in range(len(ranks))],
+                             "true_id": 1, "rank": ranks, "name_rank": [0] * len(ranks),
+                             "top1_id": [1 if r == 0 else 2 for r in ranks], "confident": True,
+                             "identify_ms": 10.0 if identifier == "orb" else 1000.0})
+
+    def run(identifier, ranks):
+        return {"meta": {"kind": "identifier", "identifier": identifier,
+                         "source": bench.PLAIN_SOURCE}, "cards": cards(identifier, ranks)}
+
+    # Shortlist: wrong on crop 1 (inside the baseline's 3) and crop 4 (outside them)
+    runs = [run("orb", [0, -1, 0, 0, -1]), run("orb_exhaustive", [0, 0, -1])]
+    row = bench.exhaustive_table(runs).iloc[0]
+    assert row["n"] == 3
+    assert row["shortlist_top1"] == pytest.approx(2 / 3)  # crop 4 left out
+    assert row["exhaustive_top1"] == pytest.approx(2 / 3)
+    assert (row["only_exhaustive_right"], row["only_shortlist_right"]) == (1, 1)
+    assert row["same_top1"] == pytest.approx(1 / 3)
+    assert row["speedup"] == pytest.approx(100)
+    assert bench.exhaustive_table([run("orb", [0])]).empty  # no baseline: no table
+
+
+def test_bootstrap_ci_covers_the_mean_and_respects_clusters():
+    values = np.array([1.0] * 80 + [0.0] * 20)
+    lo, hi = bootstrap_ci(lambda ix: values[ix].mean(), len(values))
+    assert lo < 0.8 < hi and 0.65 < lo and hi < 0.95
+    # Ten identical rows per cluster: resampling clusters must widen the bar
+    clusters = np.repeat(np.arange(10), 10)
+    clo, chi = bootstrap_ci(lambda ix: values[ix].mean(), len(values), clusters)
+    assert chi - clo > hi - lo
+    assert bootstrap_ci(lambda ix: values[ix].mean(), len(values)) == (lo, hi)  # fixed seed
+
+
+def test_identification_summary_error_bars_and_shortlist():
+    df = pd.DataFrame({"identifier": "x", "true_id": [1] * 10 + [None],
+                       "rank": [0] * 8 + [-1, -1, -1], "name_rank": [0] * 8 + [-1, -1, -1],
+                       "confident": [True] * 11,
+                       "shortlist_rank": [0] * 8 + [3, -1, -1]})
+    row = identification_summary(df, ("identifier",), ci=True).iloc[0]
+    assert row["top1_lo"] <= row["top1"] == 0.8 <= row["top1_hi"]
+    assert row["shortlist_recall"] == pytest.approx(0.9)       # 9 of 10 labelled shortlisted
+    assert row["miss_not_shortlisted"] == pytest.approx(0.1)   # wrong, never shortlisted
+    assert row["miss_after_shortlist"] == pytest.approx(0.1)   # wrong, but RANSAC had it
+    assert row["fp_confident"] == 1.0 and row["n_negatives"] == 1
+    plain = identification_summary(df.drop(columns="shortlist_rank"), ("identifier",)).iloc[0]
+    assert "shortlist_recall" not in plain and "top1_lo" not in plain
+
+
+def test_shortlist_rank_is_logged(harness):
+    class Shortlisting(BaseIdentifier):
+        def identify(self, rectified_crop, top_k=5):
+            return IdentificationResult([2], [1.0], {"confident": True, "shortlist": [2, 1]})
+
+    samples = [H.CropSample("a", 1, image=np.zeros((4, 4, 3), np.uint8)),
+               H.CropSample("b", 3, image=np.zeros((4, 4, 3), np.uint8))]
+    df = harness.run_identifier("s", Shortlisting(), samples).cards_df()
+    assert list(df["shortlist_rank"]) == [1, -1]
+    plain = harness.run_identifier("color", ColorIdentifier(), samples[:1]).cards_df()
+    assert plain["shortlist_rank"].isna().all()  # identifiers without a shortlist
+
+
 def test_util_modules_refuse_to_run_standalone():
     import subprocess
     import sys
@@ -8672,6 +11731,103 @@ def test_util_modules_refuse_to_run_standalone():
                 "src.utils.timer", "src.evaluation.harness", "src.evaluation.metrics"):
         out = subprocess.run([sys.executable, "-m", mod], cwd=root, capture_output=True, text=True)
         assert out.returncode == 1 and "library module" in out.stderr, mod
+
+
+# ==============================================================================
+# Logistic fit, mean / ratio error bars, peak memory
+# ==============================================================================
+
+def test_logistic_fit_recovers_known_coefficients():
+    from src.evaluation.metrics import logistic_fit
+    rng = np.random.default_rng(0)
+    n = 20000
+    flags = rng.integers(0, 2, (n, 2)).astype(float)
+    X = np.column_stack([np.ones(n), flags])
+    true_beta = np.array([1.0, -2.0, 0.5])
+    y = (rng.random(n) < 1 / (1 + np.exp(-X @ true_beta))).astype(float)
+    np.testing.assert_allclose(logistic_fit(X, y), true_beta, atol=0.1)
+
+
+def test_logistic_fit_stays_finite_under_perfect_separation():
+    from src.evaluation.metrics import logistic_fit
+    # A flag present only on crops that all pass: unpenalized, its coefficient runs to infinity
+    X = np.column_stack([np.ones(40), np.r_[np.ones(5), np.zeros(35)]])
+    y = np.r_[np.ones(5), (np.arange(35) % 2).astype(float)]
+    beta = logistic_fit(X, y)
+    assert np.isfinite(beta).all()
+    assert beta[1] > 0  # the flag still reads as helping
+
+
+def test_logistic_fit_intercept_only_is_log_odds():
+    from src.evaluation.metrics import logistic_fit
+    y = np.r_[np.ones(30), np.zeros(10)]
+    beta = logistic_fit(np.ones((40, 1)), y)
+    assert beta[0] == pytest.approx(np.log(30 / 10), abs=1e-6)
+
+
+def test_mean_ci_brackets_mean_and_is_reproducible():
+    from src.evaluation.metrics import mean_ci
+    values = np.r_[np.ones(70), np.zeros(30)]
+    lo, hi = mean_ci(values)
+    assert lo <= 0.7 <= hi
+    assert 0.55 < lo < 0.7 < hi < 0.85
+    assert mean_ci(values) == (lo, hi)  # fixed seed
+
+
+def test_mean_ci_constant_values_have_zero_width():
+    from src.evaluation.metrics import mean_ci
+    assert mean_ci(np.ones(25)) == (1.0, 1.0)
+
+
+def test_mean_ci_clusters_widen_the_interval():
+    from src.evaluation.metrics import mean_ci
+    # 10 scenes of 10 cards; each scene is all right or all wrong, so the rows aren't independent
+    values = np.repeat(np.r_[np.ones(6), np.zeros(4)], 10)
+    scenes = np.repeat(np.arange(10), 10)
+    lo_rows, hi_rows = mean_ci(values)
+    lo_scenes, hi_scenes = mean_ci(values, clusters=scenes)
+    assert hi_scenes - lo_scenes > hi_rows - lo_rows
+
+
+def test_mean_ci_empty_is_nan():
+    from src.evaluation.metrics import mean_ci
+    lo, hi = mean_ci(np.array([]))
+    assert np.isnan(lo) and np.isnan(hi)
+
+
+def test_ratio_ci_brackets_pooled_ratio():
+    from src.evaluation.metrics import ratio_ci
+    num = np.array([3, 4, 2, 5, 4, 3, 5, 1])
+    den = np.array([4, 5, 3, 5, 5, 4, 6, 2])
+    lo, hi = ratio_ci(num, den)
+    assert lo <= num.sum() / den.sum() <= hi
+    assert ratio_ci(num, den) == (lo, hi)
+
+
+@pytest.mark.filterwarnings("ignore:All-NaN slice encountered:RuntimeWarning")
+def test_ratio_ci_zero_denominator_is_nan():
+    from src.evaluation.metrics import ratio_ci
+    lo, hi = ratio_ci(np.zeros(5), np.zeros(5))
+    assert np.isnan(lo) and np.isnan(hi)
+
+
+@pytest.mark.parametrize("device", [None, "cpu"])
+def test_peak_memory_is_none_off_gpu(device):
+    from src.evaluation.metrics import peak_memory_mb, reset_peak_memory
+    reset_peak_memory(device)  # no-op, must not raise
+    assert peak_memory_mb(device) is None
+
+
+def test_peak_memory_on_cuda_when_available():
+    import torch
+    from src.evaluation.metrics import peak_memory_mb, reset_peak_memory
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    reset_peak_memory("cuda")
+    x = torch.zeros(1024, 1024, device="cuda")  # 4 MB
+    peak = peak_memory_mb("cuda")
+    del x
+    assert peak is not None and peak >= 4.0
 ```
 
 ### `tests/test_features.py`
@@ -8890,6 +12046,8 @@ is turned portrait.
 from __future__ import annotations
 
 import src  # noqa: F401  (keep above every other project / third-party import)
+
+# isort: split
 
 import itertools  # noqa: E402
 
@@ -9433,6 +12591,171 @@ def test_foundation_unavailable_gpu_override_raises(db, mock_paths, sample_card_
                              camera_cfg=cfg.camera, device="cuda")
 ```
 
+### `tests/test_occlusion.py`
+
+```python
+"""Verify occlusion masking: which of two overlapping cards is on top, and how the lower one is masked.
+
+Draws synthetic frames (bordered cards with noisy art on a dark table), so it needs no data or models.
+
+    uv run pytest tests/test_occlusion.py
+"""
+from __future__ import annotations
+
+import src  # noqa: F401  (keep above every other project / third-party import)
+
+# isort: split
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+from src.detection.base import DetectedCard, warp_card  # noqa: E402
+from src.detection.occlusion import (  # noqa: E402
+    crop_homography,
+    edge_visibility,
+    mask_overlapping_cards,
+    stacking_pairs,
+)
+
+FRAME_W, FRAME_H = 1000, 700
+CROP_W, CROP_H = 360, 503
+BORDER = 14
+
+
+def rect_quad(x: float, y: float, w: float = 250, h: float = 350) -> np.ndarray:
+    """[TL, TR, BR, BL] corners of an upright w x h card at (x, y)."""
+    return np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], np.float32)
+
+
+def draw_card(frame: np.ndarray, quad: np.ndarray, border_color, seed: int) -> None:
+    """A card as the detectors see one: a flat colored border around busy art."""
+    x0, y0 = quad.min(axis=0).astype(int)
+    x1, y1 = quad.max(axis=0).astype(int)
+    frame[y0:y1, x0:x1] = border_color
+    rng = np.random.default_rng(seed)
+    art = rng.integers(0, 256, (y1 - y0 - 2 * BORDER, x1 - x0 - 2 * BORDER, 3), dtype=np.uint8)
+    frame[y0 + BORDER:y1 - BORDER, x0 + BORDER:x1 - BORDER] = cv2.resize(
+        art[::8, ::8], (art.shape[1], art.shape[0]), interpolation=cv2.INTER_NEAREST)
+
+
+def table() -> np.ndarray:
+    return np.full((FRAME_H, FRAME_W, 3), 35, np.uint8)
+
+
+def detected(frame: np.ndarray, quad: np.ndarray, confidence: float = 1.0) -> DetectedCard:
+    crop, corners = warp_card(frame, quad, CROP_W, CROP_H)
+    return DetectedCard(rectified_crop=crop, quad_points=corners, confidence=confidence)
+
+
+@pytest.fixture
+def stacked():
+    """Card 0 lies underneath; card 1 is drawn over its lower-right corner."""
+    bottom, top = rect_quad(150, 100), rect_quad(300, 250)
+    frame = table()
+    draw_card(frame, bottom, (230, 230, 230), seed=1)
+    draw_card(frame, top, (20, 200, 240), seed=2)
+    return frame, bottom, top
+
+
+# ── stacking_pairs ───────────────────────────────────────────────────────────
+
+def test_top_card_is_found_in_either_input_order(stacked) -> None:
+    frame, bottom, top = stacked
+    assert stacking_pairs(frame, [bottom, top]) == [(1, 0)]
+    assert stacking_pairs(frame, [top, bottom]) == [(0, 1)]
+
+
+def test_fewer_than_two_quads_have_no_pairs(stacked) -> None:
+    frame, bottom, _ = stacked
+    assert stacking_pairs(frame, []) == []
+    assert stacking_pairs(frame, [bottom]) == []
+
+
+def test_separate_cards_have_no_pairs() -> None:
+    a, b = rect_quad(50, 100), rect_quad(600, 100)
+    frame = table()
+    draw_card(frame, a, (230, 230, 230), seed=1)
+    draw_card(frame, b, (20, 200, 240), seed=2)
+    assert stacking_pairs(frame, [a, b]) == []
+
+
+def test_tiny_overlap_is_ignored() -> None:
+    # 2 px of overlap along one edge: far below MIN_OVERLAP_FRACTION of a card
+    a, b = rect_quad(100, 100), rect_quad(348, 100)
+    frame = table()
+    draw_card(frame, a, (230, 230, 230), seed=1)
+    draw_card(frame, b, (20, 200, 240), seed=2)
+    assert stacking_pairs(frame, [a, b]) == []
+
+
+# ── edge_visibility ──────────────────────────────────────────────────────────
+
+def test_top_cards_edge_shows_more_than_the_hidden_one(stacked) -> None:
+    frame, bottom, top = stacked
+    img = cv2.GaussianBlur(frame, (5, 5), 0).astype(np.float32)
+    vis_top = edge_visibility(img, top, bottom)
+    vis_bottom = edge_visibility(img, bottom, top)
+    assert vis_top is not None and vis_bottom is not None
+    assert vis_top > vis_bottom
+
+
+def test_edge_visibility_is_none_when_outline_never_enters_other() -> None:
+    a, b = rect_quad(50, 100), rect_quad(600, 100)
+    frame = table()
+    draw_card(frame, a, (230, 230, 230), seed=1)
+    img = frame.astype(np.float32)
+    assert edge_visibility(img, a, b) is None
+
+
+# ── crop_homography ──────────────────────────────────────────────────────────
+
+def test_crop_homography_maps_quad_onto_crop_corners(stacked) -> None:
+    frame, bottom, _ = stacked
+    card = detected(frame, bottom)
+    mapped = cv2.perspectiveTransform(card.quad_points.reshape(-1, 1, 2), crop_homography(card))
+    expected = np.array([[0, 0], [CROP_W - 1, 0], [CROP_W - 1, CROP_H - 1], [0, CROP_H - 1]], np.float32)
+    np.testing.assert_allclose(mapped.reshape(4, 2), expected, atol=1e-3)
+
+
+# ── mask_overlapping_cards ───────────────────────────────────────────────────
+
+def test_lower_card_is_masked_and_top_card_is_untouched(stacked) -> None:
+    frame, bottom, top = stacked
+    cards = [detected(frame, bottom), detected(frame, top)]
+    top_before = cards[1].rectified_crop.copy()
+
+    assert mask_overlapping_cards(frame, cards) is cards
+
+    low, high = cards
+    assert low.metadata["occluded_by"] == [1]
+    assert high.metadata["occluded_by"] == []
+    assert high.metadata["visible_fraction"] == 1.0
+    assert (high.visible_mask == 255).all()
+    np.testing.assert_array_equal(high.rectified_crop, top_before)
+
+    # The top card covers the bottom card's lower-right 100x200 of 250x350 (~23%); dilation
+    # grows the mask a little past that
+    assert 0.70 < low.metadata["visible_fraction"] < 0.77
+    assert low.visible_mask.shape == (CROP_H, CROP_W)
+    assert low.rectified_crop.shape == (CROP_H, CROP_W, 3)
+    assert (low.rectified_crop[low.visible_mask == 0] == 0).all()
+    # The hidden area is the crop's lower-right; its upper-left stays visible
+    assert low.visible_mask[-5, -5] == 0
+    assert low.visible_mask[5, 5] == 255
+
+
+def test_lone_card_gets_a_full_mask(stacked) -> None:
+    frame, bottom, _ = stacked
+    cards = mask_overlapping_cards(frame, [detected(frame, bottom)])
+    assert cards[0].metadata == {"occluded_by": [], "visible_fraction": 1.0}
+    assert (cards[0].visible_mask == 255).all()
+
+
+def test_empty_list_is_returned_unchanged() -> None:
+    assert mask_overlapping_cards(table(), []) == []
+```
+
 ### `tests/test_ocr_crops.py`
 
 ```python
@@ -9595,6 +12918,160 @@ def test_accuracy_on_reference_sample(ocr_setup, location_ids, card_height: int)
 
     accuracy = 1 - len(misses) / len(sample)
     assert accuracy >= 0.9, f"Top-1 accuracy {accuracy:.0%} at {card_height}px; misses: {misses[:10]}"
+```
+
+### `tests/test_ocr_text.py`
+
+```python
+"""Verify the OCR identifier's text handling: name cleaning, edit distance and ranking.
+
+Builds the identifier without loading RapidOCR (its _read is stubbed), so it needs no models.
+
+    uv run pytest tests/test_ocr_text.py
+"""
+from __future__ import annotations
+
+import src  # noqa: F401  (keep above every other project / third-party import)
+
+# isort: split
+
+from typing import List  # noqa: E402
+
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+from src.identification.ocr import OCRIdentifier  # noqa: E402
+from src.utils.config import load_project_config  # noqa: E402
+from src.utils.db import CardRecord  # noqa: E402
+
+CFG = load_project_config()
+
+CATALOG = [
+    (1, "tanana wise woman"),
+    (2, "tangle"),
+    (3, "mr smee bumbling mate"),
+    (4, "mickey mouse brave little tailor"),
+    (5, "mickey mouse true friend"),
+    (6, "felix fixer"),
+]
+
+
+def make_identifier(read_text: str, names: List[tuple] = CATALOG, max_edit_distance: int = 3) -> OCRIdentifier:
+    """An OCRIdentifier with a fixed catalog whose OCR always reads `read_text`."""
+    ocr = OCRIdentifier.__new__(OCRIdentifier)
+    ocr.upscale, ocr.padding = 1, 0
+    ocr.regions = CFG.camera["ocr_regions"]
+    ocr.max_edit_distance = max_edit_distance
+    ocr.name_index = {name: CardRecord(id=i, simple_name=name, image_path=f"{i}.png")
+                      for i, name in names}
+    ocr._names = list(ocr.name_index)
+    ocr._read = lambda crop: read_text
+    return ocr
+
+
+CARD = np.full((503, 360, 3), 200, np.uint8)
+
+
+# ── _clean_name ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("raw, expected", [
+    ("Mr. Smee 3", "mr smee"),
+    ("Pongo OL' RASCAL", "pongo ol' rascal"),
+    ("Pongo OL’ RASCAL", "pongo ol' rascal"),
+    ("‘Tis", "'tis"),
+    ("Félix  Fixer", "felix fixer"),
+    ("4 Elsa 2 Spirit of Winter 5", "elsa spirit of winter"),
+    ("Hei-Hei & Friends*", "hei-hei & friends*"),
+    ("Stitch, Rock Star!", "stitch rock star"),
+    ("  spaced   out  ", "spaced out"),
+    ("Goofy3", "goofy3"),  # digits inside a word are kept: only whole-number words are cost/stats
+    ("7 8", ""),
+    ("", ""),
+])
+def test_clean_name_matches_simple_name_format(raw, expected) -> None:
+    assert OCRIdentifier._clean_name(raw) == expected
+
+
+# ── _distance ────────────────────────────────────────────────────────────────
+
+def test_exact_name_has_zero_distance() -> None:
+    assert OCRIdentifier._distance("tangle", "tangle") == 0
+
+
+def test_name_without_subtitle_matches_its_card_over_a_similar_short_name() -> None:
+    # "tanana" vs "tanana wise woman" is 11 edits whole, but 0 + PREFIX_PENALTY by prefix
+    to_tanana = OCRIdentifier._distance("tanana", "tanana wise woman")
+    to_tangle = OCRIdentifier._distance("tanana", "tangle")
+    assert to_tanana == OCRIdentifier.PREFIX_PENALTY
+    assert to_tanana < to_tangle
+
+
+def test_complete_read_beats_prefix_match() -> None:
+    # "mickey mouse" is a full card name and a prefix of another: the full name must win
+    assert OCRIdentifier._distance("mickey mouse", "mickey mouse") < \
+        OCRIdentifier._distance("mickey mouse", "mickey mouse true friend")
+
+
+def test_longer_query_is_not_prefix_matched() -> None:
+    # The query has more words than the name: plain Levenshtein only
+    assert OCRIdentifier._distance("tangle extra", "tangle") == len(" extra")
+
+
+# ── identify ─────────────────────────────────────────────────────────────────
+
+def test_exact_read_is_top1_and_confident() -> None:
+    result = make_identifier("Tangle 4").identify(CARD, top_k=3)
+    assert result.top1_id == 2
+    assert result.top1_score == 1.0
+    assert result.metadata["raw_text"] == "Tangle 4"
+    assert result.metadata["query"] == "tangle"
+    assert result.metadata["distances"][0] == 0
+    assert result.metadata["confident"] is True
+    assert len(result.predicted_ids) == 3
+    assert result.scores == sorted(result.scores, reverse=True)
+    assert all(0.0 <= s <= 1.0 for s in result.scores)
+
+
+def test_small_misread_is_still_confident() -> None:
+    result = make_identifier("Mr Snee Bumbling Mate").identify(CARD)
+    assert result.top1_id == 3
+    assert result.metadata["distances"][0] == 1
+    assert result.metadata["confident"] is True
+
+
+def test_tied_top_match_is_not_confident() -> None:
+    # "mickey mouse" alone matches both Mickey versions by prefix equally
+    result = make_identifier("Mickey Mouse").identify(CARD)
+    assert set(result.predicted_ids[:2]) == {4, 5}
+    assert result.metadata["distances"][0] == result.metadata["distances"][1]
+    assert result.metadata["confident"] is False
+
+
+def test_far_read_is_not_confident() -> None:
+    result = make_identifier("zzzzzzzz qqqq", max_edit_distance=2).identify(CARD)
+    assert result.metadata["distances"][0] > 2
+    assert result.metadata["confident"] is False
+
+
+@pytest.mark.parametrize("text", ["", "3 5"])
+def test_unreadable_banner_returns_empty_result(text) -> None:
+    result = make_identifier(text).identify(CARD)
+    assert result.predicted_ids == []
+    assert result.top1_id is None
+    assert result.metadata["confident"] is False
+
+
+def test_top_k_larger_than_catalog() -> None:
+    result = make_identifier("tangle").identify(CARD, top_k=50)
+    assert len(result.predicted_ids) == len(CATALOG)
+
+
+def test_location_uses_its_own_name_region() -> None:
+    ocr = make_identifier("tangle")
+    portrait = ocr.crop_name(CARD)
+    landscape = ocr.crop_name(np.zeros((360, 503, 3), np.uint8), is_location=True)
+    assert portrait.size and landscape.size
+    assert ocr.regions["title_box"] != ocr.regions["location_title_box"]
 ```
 
 ### `tests/test_phash.py`
@@ -9949,6 +13426,8 @@ checkpoint that can't be found.
 from __future__ import annotations
 
 import src  # noqa: F401  (keep above every other project / third-party import)
+
+# isort: split
 
 import copy  # noqa: E402
 import os  # noqa: E402

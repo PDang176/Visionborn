@@ -4,12 +4,12 @@
 
 This document covers how each card-recognition pipeline runs, which files it creates and uses, how its output is scored, and how the pipelines compare on speed and accuracy on this machine.
 
-**Measured on:** AMD Ryzen (Zen 3), 12 threads, NVIDIA RTX 3060 Ti (8 GB). Python 3.14, OpenCV 5.0, FAISS 1.16, torch `2.15.0+cu132` (CUDA 13.2). §2–§7.4 were measured by hand on 2026-11-17; the model sizes (§2.6) and the full benchmark run (§7.5–7.6) on 2026-12-08; the test counts (§2.7) on 2026-12-12. Where a later section quotes a newer figure, the full run's is the one to trust.
+**Measured on:** AMD Ryzen (Zen 3), 12 threads, NVIDIA RTX 3060 Ti (8 GB). Python 3.14, OpenCV 5.0, FAISS 1.16, torch `2.15.0+cu132` (CUDA 13.2). §2–§7.4 were measured by hand on 2026-11-17; the model sizes (§2.6) on 2026-12-08; the test counts (§2.7) on 2026-12-12; the full benchmark run (§7.5–7.6) on 2026-12-12/13 and the cold-startup run (§7.7) on 2026-12-13. Where a later section quotes a newer figure, the full run's is the one to trust.
 
 - `dinov3` and `radio` run on the **GPU** (CUDA, FP16). `dinov3_cpu` and `radio_cpu` are the same identifiers forced onto the CPU (FP32), for a side-by-side comparison (§6.4). All four were measured back to back in one session with nothing else running.
 - Everything else (`classical`, `phash`, `sift`, `orb`, `ocr`, FAISS search) is **CPU-only by design**: OpenCV is not a CUDA build, FAISS is `faiss-cpu`, and RapidOCR uses CPU onnxruntime. Only the PyTorch models can use a GPU.
 
-**Measured with:** 150 reference cards (every ~22nd non-location card). Each card was shrunk to a given height and then rectified back to 360×503, which simulates a card that many pixels tall in a 1080p frame. A synthetic 1080p table of 5 cards was also run through the detector. These images are clean: no glare, blur, sleeves or perspective tilt. Real webcam footage will score lower; measuring that is the job of `04a_run_benchmark.py` and its corruption sweeps (§7.5). Its first full run (2026-12-08) is in §7.6, compared with the earlier smoke run.
+**Measured with:** 150 reference cards (every ~22nd non-location card). Each card was shrunk to a given height and then rectified back to 360×503, which simulates a card that many pixels tall in a 1080p frame. A synthetic 1080p table of 5 cards was also run through the detector. These images are clean: no glare, blur, sleeves or perspective tilt. Real webcam footage will score lower; measuring that is the job of `04a_run_benchmark.py` and its corruption sweeps (§7.5). Its latest full run (2026-12-12) is in §7.6, compared with the earlier smoke run; cold startup and RAM (`04b_measure_startup.py`) are in §7.7.
 
 ## Contents
 
@@ -482,7 +482,7 @@ Builds the files described in §3, one `--index` at a time or all of them. `dino
 
 #### How it runs
 
-1. Runs YOLO26n-OBB (`models/best.pt`) on the full frame at `imgsz` 640, `conf` 0.50, NMS IoU 0.70 (`benchmark.yaml`), on the runtime device with FP16 on CUDA. NMS was 0.45 until 2026-12-12: at that setting two genuinely overlapping cards (stacks, fanned hands) were often treated as one, and cards 40–55% covered were found only 69% of the time. On 300 test scenes, 0.70 raised recall from 92.8% to 99.75% (precision 99.96% → 99.89%). The 2026-12-08 results in §7.6 were measured at 0.45.
+1. Runs YOLO26n-OBB (`models/best.pt`) on the full frame at `imgsz` 640, `conf` 0.50, NMS IoU 0.70 (`benchmark.yaml`), on the runtime device with FP16 on CUDA. NMS was 0.45 until 2026-12-12: at that setting two genuinely overlapping cards (stacks, fanned hands) were often treated as one, and cards 40–55% covered were found only 69% of the time. On 300 test scenes, 0.70 raised recall from 92.8% to 99.75% (precision 99.96% → 99.89%). The full run in §7.6 (2026-12-12) uses 0.70; the first full run (2026-12-08) used 0.45.
 2. Takes each box's 4 corners in full-resolution frame pixels, most confident first.
 3. Warps each to 360×503 with the same `warp_card` as `classical`, so identifiers get identical crops from either detector.
 4. Masks overlaps like `classical` (`detection/occlusion.py`).
@@ -694,17 +694,17 @@ Exhaustive modes were run on a 12-card sample at 300 and 180 px only, because ea
 | Identifier | Median (p95) per card | Start-up | 5-card table | Index on disk | Fits a 33 ms frame? |
 | --- | --- | --- | --- | --- | --- |
 | `phash` | 1 ms (2 ms) | 0.01 s | 5/5, 6 ms | 41 KB | Yes, even with 5 cards |
-| `dinov3` (GPU) | 12 ms (13 ms) | 0.6 s | 5/5, ~62 ms | 5 MB (+86 MB model) | ~2 cards |
+| `dinov3` (GPU) | 12 ms (13 ms) | 0.5 s | 5/5, ~62 ms | 5 MB (+86 MB model) | ~2 cards |
 | `radio` (GPU) | 12 ms (13 ms) | 1.35 s | 5/5, ~62 ms | 31 MB (+393 MB model) | ~2 cards |
-| `orb` | 30 ms (70 ms) | 0.17 s | 5/5, 190 ms | 175 MB | 1 card at the median |
-| `dinov3_cpu` | 40 ms (45 ms) | 0.09 s | 5/5, 186 ms | 5 MB (+86 MB model) | No |
-| `sift` | 80–105 ms (170 ms) | 0.6 s | 5/5, 612 ms | 501 MB | No |
-| `ocr` | 110 ms (255 ms) | 0.5 s | 5/5, 701 ms | none (+16 MB models) | No |
-| `radio_cpu` | 378 ms (415 ms) | 0.6 s | 5/5, 1,922 ms | 31 MB (+393 MB model) | No |
-| `orb_exhaustive` | ~8 s (15 s) | 0.1 s | — | 101 MB | No: offline baseline only |
-| `sift_exhaustive` | ~14–20 s (20–39 s) | 0.5 s | — | 263 MB | No: offline baseline only |
+| `orb` | 30 ms (70 ms) | 0.26 s | 5/5, 190 ms | 175 MB | 1 card at the median |
+| `dinov3_cpu` | 40 ms (45 ms) | 0.08 s | 5/5, 186 ms | 5 MB (+86 MB model) | No |
+| `sift` | 80–105 ms (170 ms) | 0.94 s | 5/5, 612 ms | 501 MB | No |
+| `ocr` | 110 ms (255 ms) | 0.44 s | 5/5, 701 ms | none (+16 MB models) | No |
+| `radio_cpu` | 378 ms (415 ms) | 0.51 s | 5/5, 1,922 ms | 31 MB (+393 MB model) | No |
+| `orb_exhaustive` | ~8 s (15 s) | 0.06 s | — | 101 MB | No: offline baseline only |
+| `sift_exhaustive` | ~14–20 s (20–39 s) | 0.56 s | — | 263 MB | No: offline baseline only |
 
-Start-up is the full run's `load_ms` (§7.6): building the model and loading its index, after the benchmark has already paid the one-off process costs (imports, CUDA context, cuBLAS / cuDNN; §7.5). The `*_cpu` variants load fastest because their weights are still in the OS file cache from the GPU run just before. The `*_exhaustive` start-ups are from the earlier hand-run test, since the full run didn't include them. In a fresh process, the first GPU model also pays several seconds of CUDA initialization.
+Start-up is the full run's `load_ms` (§7.6): building the model and loading its index, after the benchmark has already paid the one-off process costs (imports, CUDA context, cuBLAS / cuDNN; §7.5). The `*_cpu` variants load fastest because their weights are still in the OS file cache from the GPU run just before. In a fresh process every model also pays ~2.15 s of shared imports, and the GPU models a slow first call; §7.7 has those cold figures.
 
 On the GPU, DINOv3 and RADIO are now the **fastest identifiers after pHash**, and they have the tightest p95 of the useful options. Their cost doesn't depend on image content, unlike SIFT/ORB, whose verification time varies with how many keypoints match.
 
@@ -741,7 +741,7 @@ python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
 
 **What the full run does:**
 
-1. Every identifier (`--identifiers all`, the default) on the 2,000 crops from 03c, except the two `*_exhaustive` baselines: they take seconds per card, so they run on only the first `--exhaustive-limit` crops (default 100) with `--exhaustive-warmup` warm-up calls (default 1), adding about 40–55 min. `--identifiers live` leaves them out. The 2026-12-08 full run predates this default and used `live`.
+1. Every identifier (`--identifiers all`, the default) on the 2,000 crops from 03c, except the two `*_exhaustive` baselines: they take seconds per card, so they run on only the first `--exhaustive-limit` crops (default 100) with `--exhaustive-warmup` warm-up calls (default 1), adding about 55 min (`sift_exhaustive` ~18 s and `orb_exhaustive` ~6 s per crop in the 2026-12-12 run). `--identifiers live` leaves them out.
 2. The same crops at every non-zero `benchmark.yaml corruption_sweeps` level (`--sweep`, default all of blur, tilt, glare, occlusion). The plain run counts as level 0. Each model loads once for its plain run and all its sweep levels. `--sweep-identifiers` defaults to the identifiers minus the `*_cpu` baselines, which match the GPU model's accuracy at ~10× the time.
 3. `--detectors` (default `classical,yolo_obb`) × `--pipeline-identifiers` (default `none,phash,orb,dinov3`; `none` scores the detector alone) on the 1,500 test scenes from 02b.
 
@@ -755,7 +755,7 @@ python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
 | `exhaustive.csv` | `sift` / `orb` (shortlist) vs. their `*_exhaustive` baseline on exactly the same 100 crops (`--exhaustive-limit`): Top-1 by id and name, how often both pick the same card, how many crops only one of them got right, median ms and speed-up. Shows what the shortlist costs in accuracy |
 | `corruptions.csv` | Top-1 per identifier × 03c corruption on the plain crops: with vs. without, the raw difference, and `adjusted_effect` (a logistic regression over every corruption flag, so co-occurring corruptions are held apart), plus a `(none)` row for clean crops. Built from the raw logs joined to `labels.csv`, so it needs no extra run |
 | `detectors.csv` | Precision and recall with error bars (resampling whole scenes), mean IoU, false detections on card-free scenes, detect ms, startup |
-| `pipelines.csv` | Detector + identifier: detector recall and end-to-end Top-1 with error bars (resampling whole scenes), end-to-end Top-5 (found **and** named right), Top-1 on found cards only, detect / identify / total ms per frame, end-to-end fps, total startup, peak memory |
+| `pipelines.csv` | Detector + identifier: detector recall and end-to-end Top-1 with error bars (resampling whole scenes), end-to-end Top-5 (found **and** named right), Top-1 on found cards only, detect / identify / total ms per frame, end-to-end fps, total startup, peak memory. By card height in the frame (`benchmark.yaml evaluation.card_height_bands_px`, default <150 / 150–190 / 190–300 / 300+ px): `cards_<band>` labelled, `found_<band>` scanned, `found_top1_<band>` and `e2e_top1_<band>`. By crop orientation: `upright_share`, `found_upright` / `found_turned` and Top-1 on each |
 | `startup.csv` | Every model: load, cold first call, warm median, and how much slower the cold call is |
 | `latency.csv` | Every run × stage (detect, identify, frame total): count, mean, median, p95, min, max, fps |
 | `run.json` | Arguments, hardware, git commit |
@@ -765,7 +765,7 @@ python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
 - **Identifiers:** `identifier_accuracy_vs_latency`, `identifier_top1_vs_top5`, `identifier_latency_spread` (from the raw logs).
 - **Damage:** `sweeps_top1`, `sweeps_top5`, `corruption_effects` (heatmap from `corruptions.csv`; bold = a real effect).
 - **`sift` / `orb`:** `exhaustive_vs_shortlist`, `shortlist_misses`.
-- **Pipelines:** `pipeline_accuracy`, `pipeline_latency_breakdown`, `pipeline_latency_vs_cards` (from the raw frame logs).
+- **Pipelines:** `pipeline_accuracy`, `pipeline_accuracy_by_size` (Top-1 on found cards per card-height band, one panel per detector, each band labelled with the cards scanned), `pipeline_accuracy_by_orientation` (upright vs. turned crops), `pipeline_latency_breakdown`, `pipeline_latency_vs_cards` (from the raw frame logs).
 - **Start-up:** `startup` (warm process, from `04a`); `startup_cold` and `memory_cold` (from `04b`: the run's own folder if it holds `startup_cold_summary.csv`, else the newest `04b` run).
 
 Error bars and bands are drawn wherever the table has `*_lo` / `*_hi` columns. A chart whose input is missing is skipped with a note.
@@ -788,6 +788,7 @@ Each run is saved as soon as it finishes, so an interrupted benchmark loses only
 - **Error bars** (`bootstrap_ci`): every `*_lo` / `*_hi` column is the middle 95% of 1,000 resamples of the scored rows, with a fixed seed so tables are reproducible. Pipelines and detectors resample whole scenes, since cards in one scene aren't independent; `exhaustive.csv`'s `top1_diff` resamples the crops both versions saw (a paired comparison); `corruptions.csv` refits the regression on each resample. They're calculated from the raw logs, so `--summarize-only` adds them to older runs.
 - `shortlist_recall` (`sift` / `orb`): the identifier now logs its shortlist, and the harness the true card's place in it (`shortlist_rank`). Splits each miss into "never shortlisted" and "shortlisted but RANSAC picked another card". Needs a run made after this change.
 - Median and p95 ms, and FPS.
+- `size_orientation_summary` (pipelines): the harness logs each labelled card's height in the frame (`card_height_px`, from its labelled outline) and, for found cards, how the detector's crop is turned against the printed card (`orientation`, clockwise quarter turns from `crop_rotation`; 02b's manifest stores each card's corners as printed). Splits Top-1 by height band and by upright vs. turned crops.
 - `detection_summary`: precision, recall, mean IoU of found cards, the share of card-free frames with any detection, and median and p95 detect ms.
 - `.meta.json`: holds the peak GPU memory (CUDA peak; MPS current driver memory), startup times, hardware, git commit and the `benchmark.yaml` used.
 
@@ -810,7 +811,9 @@ for r in runs: r.save()
 
 ### 7.6 Results: full run vs. smoke run
 
-**Full run:** `20261208_160447` (2026-12-08, 16:04–19:12, about 3 h 8 min; git `1ae604f`; RTX 3060 Ti 8 GB, Windows 11, torch 2.15 + CUDA 13.2). Default arguments: 100 runs, every live identifier on all 2,000 crops, all four sweeps, and both detectors × `{none, phash, orb, dinov3}` on all 1,500 test scenes (14,338 labelled cards). Tables: `results/summary_tables/20261208_160447/`; charts: `results/figures/20261208_160447/`.
+**Full run:** `20261212_223630` (2026-12-12 22:36 → 2026-12-13 02:17, about 3 h 41 min; git `3c2ee84`, NMS IoU 0.70; RTX 3060 Ti 8 GB, Windows 11, torch 2.15 + CUDA 13.2). Default arguments: 102 runs, every identifier on all 2,000 crops (the two `*_exhaustive` baselines on the first 100), all four sweeps, and both detectors × `{none, phash, orb, dinov3}` on all 1,500 test scenes (14,338 labelled cards). Tables: `results/summary_tables/20261212_223630/`; charts: `results/figures/20261212_223630/`. Square brackets are 95% bootstrap ranges (§7.5).
+
+It replaces the first full run, `20261208_160447` (git `1ae604f`, NMS IoU 0.45, `--identifiers live`, before error bars, shortlist recall and Top-5 sweeps existed). Identifier accuracy is identical to 3 decimals between the two runs (same crops, deterministic models). Warm latencies are 3–25% lower in the new run, and the pipelines changed because `yolo_obb` recall went from 93.0% to 99.6% (§5).
 
 **Smoke run:** 2026-12-08, 30 crops, 10 scenes, blur sweep only, warm-up 3. Its log folder is gone, so the smoke figures below are the rounded ones recorded at the time. "—" means it wasn't recorded.
 
@@ -818,14 +821,42 @@ for r in runs: r.save()
 
 | Identifier | Smoke Top-1 | Full Top-1 (n=2,000) | Full Top-5 | Full name Top-1 | Smoke median ms | Full median (p95) ms | Full `confident` coverage / precision |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `sift` | 97% | **97.7%** | 99.8% | 99.8% | 103 | 104 (198) | 100% / 97.7% |
-| `orb` | 93% | 94.5% | 98.9% | 99.4% | 30 | 30 (81) | 100% / 94.5% |
-| `dinov3` (GPU) | 90% | 89.0% | 97.6% | 96.7% | 12 | 15 (19) | 79% / 92.5% |
-| `dinov3_cpu` | 90% | 89.0% | 97.6% | 96.7% | 37 | 40 (43) | 79% / 92.5% |
-| `radio_cpu` | 80% | 85.4% | 97.1% | 95.4% | 296 | 353 (368) | 72% / 88.6% |
-| `radio` (GPU) | 73% | 85.3% | 97.1% | 95.4% | 13 | 13 (14) | 72% / 88.5% |
-| `ocr` | 63% | 60.8% | 64.9% | 75.6% | 112 | 110 (242) | 71% / 79.3% |
-| `phash` | 67% | 59.1% | 73.9% | 63.5% | 0.9 | 1.0 (1.3) | 90% / 64.7% |
+| `sift` | 97% | **97.7%** [96.9, 98.3] | 99.8% | 99.8% | 103 | 95 (183) | 100% / 97.7% |
+| `orb` | 93% | 94.5% [93.4, 95.5] | 98.9% | 99.4% | 30 | 29 (78) | 99.95% / 94.5% |
+| `dinov3` (GPU) | 90% | 89.0% [87.7, 90.4] | 97.6% | 96.7% | 12 | 11.4 (12.5) | 79% / 92.5% |
+| `dinov3_cpu` | 90% | 89.0% [87.7, 90.4] | 97.6% | 96.7% | 37 | 36 (40) | 79% / 92.5% |
+| `radio_cpu` | 80% | 85.4% [83.8, 86.9] | 97.1% | 95.4% | 296 | 267 (324) | 72% / 88.6% |
+| `radio` (GPU) | 73% | 85.3% [83.7, 86.8] | 97.1% | 95.4% | 13 | 12.2 (12.4) | 72% / 88.5% |
+| `ocr` | 63% | 60.8% [58.8, 63.1] | 64.9% | 75.6% | 112 | 98 (222) | 71% / 79.3% |
+| `phash` | 67% | 59.1% [57.0, 61.1] | 73.9% | 63.5% | 0.9 | 0.87 (0.90) | 90% / 64.7% |
+| `sift_exhaustive` (n=100) | — | 95% [90, 99] | 100% | 98% | — | 18,249 (47,649) | 100% / 95% |
+| `orb_exhaustive` (n=100) | — | 92% [86, 97] | 100% | 100% | — | 6,158 (14,009) | 100% / 92% |
+
+With 2,000 crops the error bars are about ±1 point, so every gap in the ranking is real except `dinov3` vs. `dinov3_cpu` and `radio` vs. `radio_cpu`, which are the same model. On 100 crops (`*_exhaustive`) they are ±4–6 points.
+
+#### Top-5: how often the right card is among the first five
+
+Top-5 is far higher than Top-1 for the embeddings (`dinov3` 89.0 → 97.6%, `radio` 85.3 → 97.1%) and for `phash` (59.1 → 73.9%), and barely higher for `sift` (97.7 → 99.8%), `orb` (94.5 → 98.9%) and `ocr` (60.8 → 64.9%). So the embeddings nearly always rank the right card near the top; most of their misses are a reprint or a look-alike placed first, which matches their name Top-1 (96.7% / 95.4%). A second check over just the top five (for example RANSAC on `dinov3`'s five) would recover most of them. `ocr` misses are not near misses: when it reads the name wrong, the right card is usually not in its list at all. Under the sweeps (`sweeps_top5.csv`) the embeddings keep Top-5 at or above 92% at every level, including occlusion 0.3 (`dinov3` 92.2%).
+
+#### Shortlist vs. exhaustive (`sift` / `orb`)
+
+`sift` and `orb` first vote over a FAISS index of every card's descriptors and keep a shortlist; only those cards get the ratio test and RANSAC. The `*_exhaustive` baselines skip the shortlist and verify against every card (`exhaustive.csv`, the same 100 crops):
+
+| Shortlist | Top-1 shortlist → exhaustive | Difference | Same Top-1 card | Only exhaustive right / only shortlist right | Median ms shortlist → exhaustive | Speed-up |
+| --- | --- | --- | --- | --- | --- | --- |
+| `orb` | 91% → 92% | +1 [0, +3] point | 99% | 1 / 0 | 27 → 6,158 | **232×** |
+| `sift` | 95% → 95% | 0 [0, 0] | 98% | 0 / 0 | 99 → 18,249 | **184×** |
+
+**The shortlist costs at most one card in a hundred and is about 200× faster.** `exhaustive.csv` first showed `same_top1` 0.0 for `orb`: a bug in building the table, not a result. One `orb` crop returned no card, so its `top1_id` column was read as float (`128.0`), and `04a_run_benchmark.py` compared ids as strings. It now compares them as numbers, and the 2026-12-12 table was corrected by hand to the value recomputed from the raw logs (99/100).
+
+**Shortlist recall** (`identifiers.csv`, all 2,000 crops): the right card is in the shortlist for 99.8% of crops with `sift` and 99.0% with `orb`. Splitting the misses (`shortlist_misses` chart):
+
+| | Right | Wrong, never shortlisted | Wrong, shortlisted but RANSAC picked another card |
+| --- | --- | --- | --- |
+| `sift` | 97.7% | 0.2% | 2.2% |
+| `orb` | 94.5% | 1.1% | 4.5% |
+
+So the shortlist is not where these identifiers fail. 82% (`orb`) to 94% (`sift`) of the misses happen in verification, mostly a reprint with the same art winning RANSAC; name Top-1 is 99.8% / 99.4%. A bigger shortlist would not help. Better tie-breaking between printings (set symbol, collector number) would.
 
 #### Blur sweep (Top-1 at blur 0 → 15)
 
@@ -842,24 +873,36 @@ for r in runs: r.save()
 
 | Run | Smoke | Full |
 | --- | --- | --- |
-| `yolo_obb` recall / median detect ms | 91% / ~65 | 93.0% / 55 (precision 99.9%, mean IoU 0.94) |
-| `classical` recall / median detect ms | 13% / ~13 | 9.8% / 14 (precision 82.7%) |
-| `yolo_obb + orb` end-to-end Top-1 / median ms per frame | 68% / ~350 | **55.5%** / 226 |
-| `yolo_obb + dinov3` | 50% / ~220 | 39.5% / 184 |
-| `yolo_obb + phash` | — | 17.4% / 64 |
-| `classical + orb` | — | 7.0% / 27 |
-| `classical + dinov3` | — | 5.6% / 32 |
-| `classical + phash` | — | 2.3% / 16 |
+| `yolo_obb` recall / median detect ms | 91% / ~65 | **99.6%** [99.5, 99.7] / 53 (precision 99.9%, mean IoU 0.94, no detections on the 77 card-free scenes) |
+| `classical` recall / median detect ms | 13% / ~13 | 9.8% [9.1, 10.4] / 14 (precision 82.7%) |
+| `yolo_obb + orb` end-to-end Top-1 / median (p95) ms per frame | 68% / ~350 | **58.3%** [56.2, 60.5] / 236 (909) |
+| `yolo_obb + dinov3` | 50% / ~220 | 41.0% [39.5, 42.4] / 154 (299) |
+| `yolo_obb + phash` | — | 17.4% [16.7, 18.0] / 62 (116) |
+| `classical + orb` | — | 7.0% [6.4, 7.5] / 26 (113) |
+| `classical + dinov3` | — | 5.6% [5.2, 6.1] / 26 (63) |
+| `classical + phash` | — | 2.3% [2.1, 2.6] / 15 (26) |
+
+End-to-end Top-5 (found **and** the right card in the first five): `yolo_obb + orb` 61.9%, `+ dinov3` 53.8%, `+ phash` 23.3%. The jump for `dinov3` (+12.8 points) is again its near misses.
 
 **What changed from smoke to full:**
 
 - **The ranking held.** `sift` > `orb` > `dinov3` > `radio` > `ocr` ≈ `phash` on the crops, and `yolo_obb + orb` is still the best pipeline. Most identifier figures moved by 1–3 points. The exceptions were the ones 30 crops couldn't pin down: `radio` +12 points, `phash` −8.
-- **The smoke run was too optimistic about the pipelines.** End-to-end Top-1 dropped about 11–13 points on the full scene set (`yolo_obb + orb` 68 → 55.5%, `+ dinov3` 50 → 39.5%).
+- **The smoke run was too optimistic about the pipelines.** End-to-end Top-1 dropped about 9–10 points on the full scene set (`yolo_obb + orb` 68 → 58.3%, `+ dinov3` 50 → 41.0%).
 - **The blur sweep was more forgiving at scale.** `sift` lost 6 points at blur 15, not 14; `orb` lost 10, not 16. `radio` was not steady: it lost 9 points.
 
 **What the full run shows:**
 
-- **Crops from scenes are much harder than the 03c crops.** The same identifier on cards `yolo_obb` found scores far lower (`found_top1`): `orb` 94.5 → 59.7%, `dinov3` 89.0 → 42.4%, `phash` 59.1 → 18.7%. Recall (93%) is not the bottleneck; identifying the detected crop is. That points at the crop itself: overlap masking, cards partly covered, and the rectification. This is the biggest gap in the pipeline.
+- **Crops from scenes are much harder than the 03c crops.** The same identifier on cards `yolo_obb` found scores far lower (`found_top1`): `orb` 94.5 → 58.5%, `dinov3` 89.0 → 41.1%, `phash` 59.1 → 17.5%. With recall now 99.6%, the detector finds almost every card; identifying the detected crop is the bottleneck. That points at the crop itself: overlap masking, cards partly covered, and the rectification. This is the biggest gap in the pipeline. The cards NMS IoU 0.70 now recovers are mostly heavily covered ones, so `found_top1` dipped slightly (`orb` 59.7 → 58.5%) while end-to-end Top-1 rose (55.5 → 58.3%).
+- **Card size and orientation explain most of the gap** (`pipelines.csv` size / orientation columns, backfilled into this run on 2026-12-13 by re-running only the detectors: the matches were identical). Top-1 on cards `yolo_obb` found, by the card's height in the frame:
+
+  | Card height | Cards scanned | `orb` | `dinov3` | `phash` |
+  | --- | --- | --- | --- | --- |
+  | < 150 px | 7,520 (53%) | 44.6% | 29.0% | 18.0% |
+  | 150–190 px | 2,786 (20%) | 64.1% | 47.2% | 19.1% |
+  | 190–300 px | 3,376 (24%) | 79.4% | 58.9% | 16.1% |
+  | 300+ px | 600 (4%) | **89.0%** | 64.7% | 11.2% |
+
+  The 02b scenes are 1,024 px on the long side with up to 20 cards, so half the cards are under 150 px tall (the 03c crops are 503 px). At 300+ px, `orb` is close to its 94.5% on the 03c crops. And `warp_card` picks a crop's top edge from the box's geometry, not the card's content, so **49% of `yolo_obb`'s crops come out turned (almost all upside down)**. `orb` doesn't mind (58.7% upright vs. 58.4% turned), but `dinov3` drops from 56.0% to 26.7% and `phash` from 35.4% to 0%. That is also why `dinov3` and `phash` gain little from bigger cards in the table above: half of every band is upside down. Opponents' cards on a real table are upside down too, so this is not only a test-set effect.
 - **Many embedding misses are the wrong printing of the right card.** `dinov3` gets the name right 96.7% of the time but the exact printing only 89.0%. `radio` is 95.4% vs. 85.3%.
 - **The sweeps (full run, Top-1 at the strongest level):**
 
@@ -872,11 +915,11 @@ for r in runs: r.save()
   | `ocr` | 60.8% | 10.7% | 57.0% | 59.3% | 42.6% |
   | `phash` | 59.1% | 58.9% | 58.9% | 38.9% | 7.3% |
 
-  Tilt barely matters to anything at these levels. `sift` is the most robust overall. `dinov3` loses the least to blur. `phash` falls apart once any part of the card is covered, and `ocr` once it is blurred.
-- **The `confident` flag:** `sift` and `orb` flag nearly everything, so their precision is just their accuracy. `dinov3` is pickier (79% coverage, 92.5% precision). In the pipelines, `dinov3` was never confident on a false detection (`fp_confident` 0.0), against 0.125 for `orb` and `phash`.
-- **The CPU baselines score the same as the GPU models** (`dinov3_cpu` matched exactly; `radio_cpu` was within 0.1 point), at 2.6× (`dinov3`) and 27× (`radio`) the time.
-- **`classical` is not usable on these scenes:** 9.8% recall, and it fires on 3.9% of the card-free frames. When it does find a card, the crop identifies better than `yolo_obb`'s (`orb` 71% vs. 60%), probably because it only finds clean, uncovered cards.
-- **Startup:** `yolo_obb` 0.24 s load + 1.28 s first frame. `radio` is the slowest identifier to load (1.35 s). `phash` loads in 18 ms.
+  Tilt barely matters to anything at these levels. `sift` is the most robust overall. `dinov3` loses the least to blur. `phash` falls apart once any part of the card is covered, and `ocr` once it is blurred. The `sweeps_top1` / `sweeps_top5` charts draw the 95% ranges as bands; at n=2,000 they are about ±1–2 points, so a drop of 2 points or less (all of tilt, `sift` under glare) is within noise.
+- **The `confident` flag:** `sift` and `orb` flag nearly everything, so their precision is just their accuracy. `dinov3` is pickier (79% coverage, 92.5% precision). In the pipelines, `dinov3` was never confident on a false detection (`fp_confident` 0.0), against 0.10 for `orb` and 0.15 for `phash` with `yolo_obb` (only ~20 false detections, so these shares are rough).
+- **The CPU baselines score the same as the GPU models** (`dinov3_cpu` matched exactly; `radio_cpu` was within 0.1 point), at 3.2× (`dinov3`) and 22× (`radio`) the time.
+- **`classical` is not usable on these scenes:** 9.8% recall, and it fires on 3.9% of the card-free frames. When it does find a card, the crop identifies better than `yolo_obb`'s (`orb` 71% vs. 58.5%), probably because it only finds clean, uncovered cards.
+- **Startup (warm process):** `yolo_obb` 0.26 s load + 1.11 s first frame. `radio` is the slowest identifier to load (1.34 s), then `sift` (0.94 s, its 500 MB index). `phash` loads in 12 ms. The `*_exhaustive` first calls are 11 s (`orb`) and 42 s (`sift`).
 - **Peak GPU memory:** `dinov3` 94 MiB, `radio` 396 MiB, `yolo_obb` 20 MiB, `yolo_obb + dinov3` 104 MiB.
 
 <a id="sec-7-7"></a>
@@ -899,7 +942,33 @@ python scripts/04b_measure_startup.py --between-runs "<command that empties the 
 
 **Output:** `startup_cold.csv` (one row per child), `startup_cold_summary.csv` (median, min and max per model; for `dinov3` / `radio`, the extra startup over the `*_cpu` twin, the time saved per card and `breakeven_cards`, the number of cards after which the GPU has paid for its slower start) and `startup_cold.json` (arguments, hardware, git commit).
 
-**First smoke run** (2026-12-12, 2 repeats, warm cache, not a full run): shared imports are ~2.2 s for every model. CUDA context setup is only ~95 ms; the GPU's real extra cost lands in the first call (`yolo_obb` ~2.5 s, `dinov3` ~0.2 s vs. 0.05 s on the CPU). `dinov3` and `dinov3_cpu` both spend ~3.7 s in `load_ms`, mostly importing transformers. `dinov3` on the GPU starts ~0.26 s later than `dinov3_cpu` and paid that back after **11 cards**. `yolo_obb` adds ~1.1 GiB of RAM (Ultralytics), `dinov3` ~0.6 GiB on the GPU path vs. ~0.3 GiB on the CPU path. A full run is still to do (§9).
+**Full run:** `startup_20261213_021713` (2026-12-13, right after the 04a run; git `3c2ee84`; the default 10 live models × 5 counted repeats, 60 children with the primes; warm file cache). Tables: `results/summary_tables/startup_20261213_021713/`; charts `startup_cold` and `memory_cold` in `results/figures/20261212_223630/`. Medians of 5; the min–max range is narrow (under 0.13 s for every model except `radio`, 0.21 s).
+
+| Model | Device | Imports | Device init | `load_ms` | First call | **Startup** (min–max) | RAM added by the model | Peak RAM | Peak GPU |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `classical` | CPU | 2.15 s | — | 1 ms | 39 ms | **2.19 s** (2.17–2.23) | 20 MB | 621 MB | — |
+| `phash` | CPU | 2.13 s | — | 16 ms | 202 ms | 2.35 s (2.35–2.38) | 24 MB | 616 MB | — |
+| `orb` | CPU | 2.14 s | — | 156 ms | 213 ms | 2.51 s (2.50–2.54) | 302 MB | 894 MB | — |
+| `ocr` | CPU | 2.16 s | — | 440 ms | 245 ms | 2.84 s (2.80–2.87) | 91 MB | 710 MB | — |
+| `sift` | CPU | 2.16 s | — | 558 ms | 166 ms | 2.90 s (2.85–2.98) | 1,152 MB | 1,774 MB | — |
+| `yolo_obb` | GPU | 2.15 s | 87 ms | 182 ms | 2.39 s | 4.82 s (4.79–4.83) | 1,084 MB | 1,794 MB | 41 MB |
+| `dinov3_cpu` | CPU | 2.14 s | — | 3.56 s | 40 ms | 5.76 s (5.75–5.80) | 293 MB | 885 MB | — |
+| `dinov3` | GPU | 2.16 s | 86 ms | 3.60 s | 196 ms | 6.04 s (6.01–6.07) | 591 MB | 1,299 MB | 94 MB |
+| `radio_cpu` | CPU | 2.14 s | — | 3.99 s | 240 ms | 6.39 s (6.38–6.42) | 700 MB | 1,596 MB | — |
+| `radio` | GPU | 2.14 s | 88 ms | 4.06 s | 157 ms | 6.46 s (6.43–6.64) | 885 MB | 1,714 MB | 396 MB |
+
+`Startup` is script start → first result; the interpreter adds another ~51 ms before that for every model (`process_ms`).
+
+**What it shows:**
+
+- **The shared imports dominate the fast models.** Every child spends ~2.15 s importing `src` and the harness (torch, OpenCV, pandas) before any model code runs. For `classical`, `phash` and `orb` that is 85–98% of the startup; the models themselves are ready in 0.04–0.37 s.
+- **The embeddings' cost is importing transformers, not the GPU.** `dinov3` and `dinov3_cpu` both spend ~3.6 s in `load_ms`, `radio` and `radio_cpu` ~4.0 s, mostly importing transformers (and RADIO's remote code); the CPU and GPU variants differ by under 0.1 s here.
+- **CUDA context setup is cheap (~87 ms); the GPU's real cost is the first call.** `yolo_obb`'s first frame takes 2.39 s against 13 ms warm in the same child, which makes it the slowest-starting detector by far. `dinov3`'s first call is 196 ms on the GPU vs. 40 ms on the CPU.
+- **When the GPU pays for its slower start** (`breakeven_cards`): `dinov3` starts 0.29 s later than `dinov3_cpu` and saves 24.3 ms per card, so it is ahead after **12 cards** (2–3 frames of a 5-card table). `radio` starts only 65 ms later than `radio_cpu` and saves 247 ms per card: ahead after the **first card**. On a GPU machine the GPU path is always the right live choice.
+- **RAM:** every process starts at ~600 MB after the shared imports. `sift` adds the most (1.15 GB: its keypoint index is unpickled in full), then `yolo_obb` (1.08 GB, Ultralytics plus the CUDA libraries), `radio` (0.89 GB) and `orb` (0.30 GB). The GPU path costs RAM too: `dinov3` adds 591 MB vs. 293 MB on the CPU. GPU memory is small for every model; `radio` peaks highest at 396 MB.
+- **Warm latency here is not the benchmark's.** The 20 warm calls each child makes run on a single input right after a cold start, so CPU feature matchers read slower than in `04a` (`orb` 106 vs. 29 ms, `sift` 158 vs. 95 ms) while the GPU models agree (`dinov3` 11.4 ms in both). Use `04a` (§7.6) for steady-state latency and `04b` for startup and RAM.
+
+The file cache was warm (primed) for every counted run, so these are the startups of a second launch. A run with the cache emptied between children (`--between-runs`, RAMMap needs admin) is still to do (§9).
 
 ---
 
@@ -972,9 +1041,10 @@ Use it to spot which identifiers disagree on real footage, and to see the GPU an
 
 ## 9. Not done yet
 
-- Closing the gap between crop accuracy and pipeline accuracy (§7.6): `orb` gets 94.5% Top-1 on the 03c crops but only 59.7% on the cards `yolo_obb` finds in scenes. Next step: look at the crops the detector produces (masking of overlapping cards, rectification, covered cards).
-- `*_exhaustive` baselines on the `03c` crops: now part of the default `04a` run (100 crops each, `exhaustive.csv`), but not run yet. The 2026-12-08 full run used `live`.
-- A full `04b_measure_startup.py` run (5 repeats, every live model), and one with the file cache emptied between children (§7.7).
+- Closing the gap between crop accuracy and pipeline accuracy (§7.6): `orb` gets 94.5% Top-1 on the 03c crops but only 58.5% on the cards `yolo_obb` finds in scenes, even with detector recall at 99.6%. Next step: look at the crops the detector produces (masking of overlapping cards, rectification, covered cards).
+- Orientation: `phash` / `dinov3` (and `radio`) score 0% / 27% on upside-down crops (§7.6). Try both the crop and its 180° turn and keep the better match, or decide the card's up direction before identifying.
+- Printing tie-breaks for `sift` / `orb` and a re-check of the embeddings' top five (§7.6): most remaining crop misses are a reprint or look-alike ranked first, not a card missing from the shortlist.
+- A `04b_measure_startup.py` run with the file cache emptied between children (§7.7); the full warm-cache run is done.
 
 Optional, out of scope for now:
 

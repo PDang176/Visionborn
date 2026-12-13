@@ -322,6 +322,82 @@ def match_detections(preds: Sequence[np.ndarray], gts: Sequence[np.ndarray],
     return pairs
 
 
+def card_height_px(quad: np.ndarray) -> float:
+    """A labelled card's height in the frame (px): the mean of its two long edges.
+
+    quad is the card's outline; the long edges are taken whatever the corner order, so a card
+    lying sideways still reports its printed height."""
+    q = np.asarray(quad, np.float32).reshape(4, 2)
+    edges = np.linalg.norm(q - np.roll(q, -1, axis=0), axis=1)  # 0-1, 1-2, 2-3, 3-0
+    pair_a, pair_b = (edges[0] + edges[2]) / 2, (edges[1] + edges[3]) / 2
+    return float(max(pair_a, pair_b))
+
+
+def crop_rotation(crop_quad: np.ndarray, printed_quad: np.ndarray) -> int:
+    """How a detector's crop is turned relative to the printed card, in clockwise quarter turns.
+
+    crop_quad: the frame corners that map to the crop's [TL, TR, BR, BL] (DetectedCard.quad_points).
+    printed_quad: the labelled card's corners as printed, [TL, TR, BR, BL] (02b's scene manifest).
+    0 = upright; 2 = upside down; 1 / 3 = a quarter turn. The crop's top-left corner is matched
+    to the nearest printed corner.
+    """
+    crop_tl = np.asarray(crop_quad, np.float32).reshape(4, 2)[0]
+    printed = np.asarray(printed_quad, np.float32).reshape(4, 2)
+    return int(np.argmin(np.linalg.norm(printed - crop_tl, axis=1)))
+
+
+def _band_label(lo: Optional[float], hi: Optional[float]) -> str:
+    if lo is None:
+        return f"lt{hi:g}"
+    return f"ge{lo:g}" if hi is None else f"{lo:g}_{hi:g}"
+
+
+def height_bands(edges: Sequence[float]) -> List[Tuple[str, Optional[float], Optional[float]]]:
+    """(label, lo, hi) per card-height band from sorted edges: [150, 190, 300] gives
+    lt150, 150_190, 190_300, ge300 (lo inclusive, hi exclusive)."""
+    bounds = [None, *sorted(float(e) for e in edges), None]
+    return [(_band_label(lo, hi), lo, hi) for lo, hi in zip(bounds[:-1], bounds[1:])]
+
+
+def size_orientation_summary(cards: pd.DataFrame, edges: Sequence[float]) -> Dict[str, float]:
+    """Pipeline accuracy split by card height in the frame and by crop orientation.
+
+    cards: one pipeline's card rows, with card_height_px (every labelled card) and orientation
+    (cards the detector found). Per height band: cards_<band> (labelled cards in it),
+    found_<band> (of those, found and identified), e2e_top1_<band> (found and named right, over
+    the band's labelled cards) and found_top1_<band> (named right, over the found ones).
+    Orientation, over found cards: upright_share, and Top-1 on upright and on turned crops.
+    """
+    out: Dict[str, float] = {}
+    labelled = cards[cards["true_id"].notna()]
+    if "card_height_px" not in labelled or labelled["card_height_px"].isna().all():
+        return out
+    height = pd.to_numeric(labelled["card_height_px"], errors="coerce")
+    right = _rank_column(labelled, "rank") == 0
+    found = labelled["matched"].fillna(False).astype(bool)
+    for label, lo, hi in height_bands(edges):
+        band = height.notna()
+        if lo is not None:
+            band &= height >= lo
+        if hi is not None:
+            band &= height < hi
+        n, n_found = int(band.sum()), int((band & found).sum())
+        out[f"cards_{label}"] = n
+        out[f"found_{label}"] = n_found
+        out[f"e2e_top1_{label}"] = float((band & right).sum() / n) if n else float("nan")
+        out[f"found_top1_{label}"] = float((band & found & right).sum() / n_found) if n_found else float("nan")
+    if "orientation" in labelled and labelled["orientation"].notna().any():
+        turns = pd.to_numeric(labelled["orientation"], errors="coerce")
+        known = found & turns.notna()
+        upright, turned = known & (turns == 0), known & (turns != 0)
+        out["found_upright"] = int(upright.sum())
+        out["found_turned"] = int(turned.sum())
+        out["upright_share"] = float(upright.sum() / known.sum()) if known.any() else float("nan")
+        out["found_top1_upright"] = float((upright & right).sum() / upright.sum()) if upright.any() else float("nan")
+        out["found_top1_turned"] = float((turned & right).sum() / turned.sum()) if turned.any() else float("nan")
+    return out
+
+
 def detection_summary(frames: pd.DataFrame, cards: pd.DataFrame,
                       group_by: Sequence[str] = ("detector",), ci: bool = False) -> pd.DataFrame:
     """One row per group: precision, recall, mean IoU of found cards, false detections on

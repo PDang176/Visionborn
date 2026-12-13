@@ -1,0 +1,72 @@
+{
+  "run_name": "20261212_223630",
+  "summarized": "2026-12-13T02:17:04",
+  "runs": 102,
+  "git_commit": "3c2ee84",
+  "hardware": {
+    "os": "Windows 11",
+    "python_version": "3.14.8",
+    "torch_version": "2.15.0+cu132",
+    "active_device": "cuda",
+    "cuda_available": true,
+    "mps_available": false,
+    "mps_fallback": true,
+    "cpu": "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD",
+    "cpu_cores_physical": 6,
+    "cpu_cores_logical": 12,
+    "ram_total_gb": 15.9,
+    "cuda_version": "13.2",
+    "gpu_name": "NVIDIA GeForce RTX 3060 Ti",
+    "vram_total_gb": 8.0
+  },
+  "arguments": {
+    "source": "all",
+    "identifiers": [
+      "ocr",
+      "phash",
+      "sift",
+      "orb",
+      "sift_exhaustive",
+      "orb_exhaustive",
+      "dinov3",
+      "radio",
+      "dinov3_cpu",
+      "radio_cpu"
+    ],
+    "sweep": [
+      "blur",
+      "tilt",
+      "glare",
+      "occlusion"
+    ],
+    "sweep_identifiers": [
+      "ocr",
+      "phash",
+      "sift",
+      "orb",
+      "dinov3",
+      "radio"
+    ],
+    "detectors": [
+      "classical",
+      "yolo_obb"
+    ],
+    "pipeline_identifiers": [
+      null,
+      "phash",
+      "orb",
+      "dinov3"
+    ],
+    "split": "test",
+    "limit": null,
+    "scene_limit": null,
+    "warmup": null,
+    "exhaustive_limit": 100,
+    "exhaustive_warmup": 1,
+    "seed": 0,
+    "run_name": "20261212_223630",
+    "resume": false,
+    "summarize_only": false,
+    "dry_run": false
+  }
+}

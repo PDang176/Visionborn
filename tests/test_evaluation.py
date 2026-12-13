@@ -22,14 +22,17 @@ from src.evaluation import harness as H  # noqa: E402
 from src.evaluation.metrics import (  # noqa: E402
     NO_CORRUPTION,
     bootstrap_ci,
+    card_height_px,
     confidence_stats,
     corruption_summary,
+    crop_rotation,
     detection_summary,
     identification_summary,
     match_detections,
     name_rank,
     polygon_iou,
     rank_of,
+    size_orientation_summary,
     topk_accuracy,
 )
 from src.identification.base import BaseIdentifier, IdentificationResult  # noqa: E402
@@ -123,6 +126,35 @@ def test_polygon_matching():
     assert pairs == [(1, 0, pytest.approx(1.0))]  # best match only; each label used once
 
 
+def test_card_height_and_crop_rotation():
+    printed = np.array([[0, 0], [72, 0], [72, 100], [0, 100]], np.float32)  # TL, TR, BR, BL
+    assert card_height_px(printed) == pytest.approx(100)
+    assert card_height_px(np.roll(printed, 1, axis=0)) == pytest.approx(100)  # sideways order
+    assert crop_rotation(printed, printed) == 0
+    assert crop_rotation(np.roll(printed, -2, axis=0), printed) == 2  # crop TL = printed BR
+    assert crop_rotation(np.roll(printed, -1, axis=0), printed) == 1
+
+
+def test_size_orientation_summary_bands_and_turns():
+    cards = pd.DataFrame({
+        "true_id": [1, 1, 1, 1, 1, None],
+        "matched": [True, True, True, False, True, True],
+        "rank": [0, -1, 0, -1, 0, -1],
+        "card_height_px": [100, 140, 200, 210, 320, None],
+        "orientation": [0, 2, 0, None, 2, None],
+    })
+    out = size_orientation_summary(cards, [150, 190, 300])
+    assert out["cards_lt150"] == 2 and out["e2e_top1_lt150"] == pytest.approx(0.5)
+    assert out["cards_150_190"] == 0 and np.isnan(out["e2e_top1_150_190"])
+    assert out["cards_190_300"] == 2 and out["found_190_300"] == 1  # one card was never found
+    assert out["e2e_top1_190_300"] == pytest.approx(0.5) and out["found_top1_190_300"] == 1.0
+    assert out["cards_ge300"] == 1 and out["e2e_top1_ge300"] == 1.0
+    assert out["found_upright"] == 2 and out["found_turned"] == 2  # the false detection is left out
+    assert out["upright_share"] == pytest.approx(0.5)
+    assert out["found_top1_upright"] == 1.0 and out["found_top1_turned"] == pytest.approx(0.5)
+    assert size_orientation_summary(cards.drop(columns=["card_height_px", "orientation"]), [150]) == {}
+
+
 # ---- harness --------------------------------------------------------------------
 
 class FakeDB:
@@ -196,6 +228,8 @@ def test_run_pipeline_rows(harness, tmp_path):
     assert list(labelled["rank"]) == [0, -1] and list(labelled["matched"]) == [True, False]
     assert cards["true_id"].isna().sum() == 1
     assert frames.loc[0, "n_gt"] == 2 and frames.loc[0, "n_det"] == 2 and frames.loc[0, "n_matched"] == 1
+    assert list(labelled["card_height_px"]) == [pytest.approx(20), pytest.approx(20)]  # missed cards too
+    assert labelled["orientation"].iloc[0] == 0 and pd.isna(labelled["orientation"].iloc[1])
     det = detection_summary(frames, cards)
     assert det.loc[0, "precision"] == 0.5 and det.loc[0, "recall"] == 0.5
 

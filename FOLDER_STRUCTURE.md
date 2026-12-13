@@ -38,9 +38,6 @@ Visionborn/
 │
 ├── models/                   # Local model weights (git-ignored except the .onnx & .pt files)
 │   ├── best.pt               # Lorcana YOLO26 OBB detector from 02c (paths.yaml yolo_obb_weights)
-│   ├── best_continue.pt      # Other checkpoints of the same YOLO26n-OBB model (not loaded by default)
-│   ├── best_mac.pt
-│   ├── best_windows.pt
 │   ├── det.onnx              # RapidOCR text detection model
 │   ├── cls.onnx              # RapidOCR text angle classification model
 │   ├── rec.onnx              # RapidOCR text recognition model
@@ -49,7 +46,7 @@ Visionborn/
 │
 ├── scripts/                  # CLI entry points (run in order)
 │   ├── 01_ingest_catalog.py  # Parse allCards.json -> SQLite DB & download images/
-│   ├── 02a_build_indices.py   # Precompute pHash, SIFT, ORB, DINOv3 & RADIO indices
+│   ├── 02a_build_indices.py  # Precompute pHash, SIFT, ORB, DINOv3 & RADIO indices
 │   ├── 02b_generate_detector_scenes.py # Synthetic Lorcana scenes -> YOLO-OBB train/val/test dataset
 │   ├── 02c_train_yolo_obb.py # Train YOLO26 OBB on that dataset -> models/best.pt
 │   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips + ground truth (empty, optional)
@@ -96,7 +93,10 @@ Visionborn/
 │   ├── test_db.py            # Verify CardDatabase loading, lookups & read-only access
 │   ├── test_device.py        # Verify CUDA -> MPS -> CPU selection, sync, cache clearing & hardware info
 │   ├── test_homography.py    # Verify corner ordering & 4-point perspective unskewing
+│   ├── test_classical.py     # Verify the classical contour detector on synthetic frames (no data needed)
+│   ├── test_occlusion.py     # Verify which of two overlapping cards is on top & how the lower one is masked
 │   ├── test_ocr_crops.py     # Verify title crop alignment per set & OCR accuracy
+│   ├── test_ocr_text.py      # Verify OCR name cleaning, edit distance & ranking (RapidOCR stubbed)
 │   ├── test_indices.py       # Verify Stage 2 indices align 1-to-1 with SQLite ids & fail cleanly when missing
 │   ├── test_corruptions.py   # Verify synthetic degradation transforms
 │   ├── test_synthetic.py     # Verify 02b's synthetic scenes & their OBB labels
@@ -106,9 +106,9 @@ Visionborn/
 │   ├── test_features.py      # SIFT / ORB on the real indices: Top-1, inliers, small & blank crops, exhaustive vs. shortlist
 │   └── test_foundation.py    # DINOv3 / RADIO on the real weights: Top-1, cosine scores, batching, GPU vs. CPU
 │
-├── results/                  # Logged outputs (git-ignored)
-│   ├── raw_logs/             # Per-frame latency & prediction CSVs
-│   ├── summary_tables/       # Aggregated matrices for Section 7.5
+├── results/                  # Logged outputs (raw_logs/ & detector_runs/ git-ignored; the rest tracked)
+│   ├── raw_logs/             # 04a / 04b raw per-card, per-frame & per-process rows, one folder per run
+│   ├── summary_tables/       # 04a / 04b summary CSVs (Section 7.5), one folder per run
 │   ├── figures/              # 05's charts, one folder per benchmark run
 │   ├── detector_runs/        # YOLO-OBB training runs from 02c + cached pretrained checkpoint
 │   └── test_ocr_crops/       # name_crops.png montage saved by test_ocr_crops.py
@@ -116,6 +116,13 @@ Visionborn/
 ├── .gitignore                # Excludes .venv, caches, *.db, data/ (but allCards.json & backgrounds/),
 │                             # models/ (but *.onnx & *.pt), bulky results
 ├── BREAKDOWN.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
+├── FOLDER_STRUCTURE.md       # This file
+├── FULL_PROJECT.md           # Every tracked text file in one document (generated from `git ls-files`)
+├── PROJECT_DIAGRAM.png       # First architecture diagram (out of date)
+├── PROJECT_DIAGRAM_2.png     # Current architecture diagram
+├── PROMPT_BENCHMARK.md       # Steps for a full benchmark run + doc refresh
+├── SUMMARY.md                # Key results of the latest benchmark run
+├── PLAN.md                   # Personal planning notes (git-ignored)
 ├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev group,
 │                             # uv CUDA torch index (Windows), pytest & ruff config
 ├── uv.lock                   # Exact versions for every platform (commit it; `uv sync` installs from it)

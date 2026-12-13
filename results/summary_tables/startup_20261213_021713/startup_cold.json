@@ -1,0 +1,47 @@
+{
+  "run_name": "startup_20261213_021713",
+  "summarized": "2026-12-13T02:23:43",
+  "children": 60,
+  "counted": 50,
+  "failed": 0,
+  "cache": "warm (primed)",
+  "git_commit": "3c2ee84",
+  "hardware": {
+    "os": "Windows 11",
+    "python_version": "3.14.8",
+    "torch_version": "2.15.0+cu132",
+    "active_device": "cpu",
+    "cuda_available": true,
+    "mps_available": false,
+    "mps_fallback": true,
+    "cpu": "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD",
+    "cpu_cores_physical": 6,
+    "cpu_cores_logical": 12,
+    "ram_total_gb": 15.9
+  },
+  "arguments": {
+    "models": [
+      "ocr",
+      "phash",
+      "sift",
+      "orb",
+      "dinov3",
+      "radio",
+      "dinov3_cpu",
+      "radio_cpu",
+      "classical",
+      "yolo_obb"
+    ],
+    "repeats": 5,
+    "warm_calls": 20,
+    "between_runs": null,
+    "no_prime": false,
+    "seed": 0,
+    "timeout": 900,
+    "run_name": "startup_20261213_021713",
+    "resume": false,
+    "summarize_only": false,
+    "dry_run": false,
+    "prime": true
+  }
+}

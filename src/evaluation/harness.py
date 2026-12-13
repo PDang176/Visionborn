@@ -59,6 +59,8 @@ import pandas as pd
 from src.detection.base import BaseDetector, DetectedCard
 from src.evaluation.metrics import (
     MATCH_IOU,
+    card_height_px,
+    crop_rotation,
     match_detections,
     name_rank,
     peak_memory_mb,
@@ -295,7 +297,7 @@ class RunResult:
     def cards_df(self) -> pd.DataFrame:
         df = pd.DataFrame(self.cards)
         # Nullable ints: an empty id would otherwise turn the column to floats (2071.0)
-        for col in ("true_id", "top1_id", "gt_index"):
+        for col in ("true_id", "top1_id", "gt_index", "orientation"):
             if col in df:
                 df[col] = df[col].astype("Int64")
         return df
@@ -505,7 +507,14 @@ class Harness:
                 row = {**base, "gt_index": g, "matched": g is not None, "iou": iou,
                        "det_confidence": det.confidence,
                        "visible_fraction": (float((det.visible_mask > 0).mean())
-                                            if det.visible_mask is not None else 1.0)}
+                                            if det.visible_mask is not None else 1.0),
+                       # the labelled card's height in the frame, and how the crop is turned
+                       # against the printed card (0 upright, 2 upside down; 02b's quads are
+                       # stored as printed)
+                       "card_height_px": (card_height_px(scene.cards[g].quad)
+                                          if g is not None else None),
+                       "orientation": (crop_rotation(det.quad_points, scene.cards[g].quad)
+                                       if g is not None else None)}
                 if identifier is not None:
                     row.update(self._identify_row(identifier, det.rectified_crop, true_id, timer))
                     identify_total += row["identify_ms"]
@@ -522,6 +531,7 @@ class Harness:
                     continue
                 card_rows.append({**base, "gt_index": g, "matched": False, "iou": float("nan"),
                                   "det_confidence": None, "visible_fraction": None,
+                                  "card_height_px": card_height_px(card.quad), "orientation": None,
                                   "true_id": card.true_id, "true_name": self._name(card.true_id),
                                   "pred_ids": "", "scores": "", "top1_id": None,
                                   "top1_name": None, "top1_score": None, "confident": False,

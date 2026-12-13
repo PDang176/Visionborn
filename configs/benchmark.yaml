@@ -5,6 +5,10 @@ runtime:
   warmup_frames: 50                # Untimed frames to warm GPU caches before logging ms
   top_k: [1, 5]                    # Metrics evaluated at Top-1 and Top-5
 
+# Scoring of the detector + identifier pipelines (04a's pipelines.csv)
+evaluation:
+  card_height_bands_px: [150, 190, 300]  # band edges for accuracy by card height in the frame: <150, 150-190, 190-300, 300+
+
 # Detection hyperparameters
 detectors:
   mask_overlaps: true             # Fill the parts of a card's crop that another detected card lies on top of

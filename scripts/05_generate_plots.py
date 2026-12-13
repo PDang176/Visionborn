@@ -21,6 +21,9 @@ From 04a_run_benchmark.py:
     exhaustive_vs_shortlist          sift / orb shortlist vs exhaustive Top-1 on the same crops
     shortlist_misses                 sift / orb: right, wrong though shortlisted, never shortlisted
     pipeline_accuracy                detector recall, Top-1 on found cards, end-to-end Top-1
+    pipeline_accuracy_by_size        Top-1 on found cards per card-height band, one panel per
+                                     detector, each band labelled with the cards scanned
+    pipeline_accuracy_by_orientation Top-1 on found cards, upright vs turned (upside-down) crops
     pipeline_latency_breakdown       median detect + identify ms per frame, total median / p95
     pipeline_latency_vs_cards        median frame ms against the number of cards detected
     startup                          load + cold first call per model (warm process)
@@ -39,7 +42,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import matplotlib
 
@@ -465,6 +468,30 @@ def _pipelines(tables: Path) -> Optional[pd.DataFrame]:
     return df
 
 
+def _height_bands(df: pd.DataFrame) -> List[Tuple[str, str]]:
+    """(column suffix, axis label) for every card-height band pipelines.csv has, smallest first."""
+    out = []
+    for col in df.columns:
+        if not col.startswith("cards_"):
+            continue
+        band = col[len("cards_"):]
+        if band.startswith("lt"):
+            label, key = f"<{band[2:]}", float(band[2:]) - 1e6
+        elif band.startswith("ge"):
+            label, key = f"{band[2:]}+", float(band[2:]) + 1e6
+        else:
+            lo, hi = band.split("_")
+            label, key = f"{lo}\u2013{hi}", float(lo)
+        out.append((key, band, label))
+    return [(b, lab) for _, b, lab in sorted(out)]
+
+
+def _bar_labels(ax, xs, vals, fontsize=6.5):
+    for x, v in zip(xs, vals):
+        if v == v:
+            ax.text(x, v + 0.015, f"{v:.0%}", ha="center", va="bottom", fontsize=fontsize, color=TEXT_2)
+
+
 def plot_pipeline_accuracy(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
     df = read_csv(tables / "pipelines.csv")
     if df is None:
@@ -498,6 +525,89 @@ def plot_pipeline_accuracy(tables: Path, raw: Path, info: dict) -> Optional[plt.
             if error_extent(df, "e2e_top1") is not None else "")
     subtitle(fig, f"{frames:,} scenes, {cards:,} labelled cards. End-to-end Top-1 counts a missed card "
                   f"as wrong.{bars}")
+    return fig
+
+
+def _pipelines_with(tables: Path, col: str) -> Optional[pd.DataFrame]:
+    """pipelines.csv with display labels, or None (with a note) if it lacks `col`."""
+    df = read_csv(tables / "pipelines.csv")
+    if df is None:
+        return None
+    if col not in df or df[col].isna().all():
+        print(f"  (no {col} in pipelines.csv: a run from before these columns; skipping)")
+        return None
+    df = df.assign(label=[pipeline_label(d, i) for d, i in zip(df["detector"], df["identifier"])])
+    return df.sort_values(["detector", "e2e_top1"], ascending=[False, False]).reset_index(drop=True)
+
+
+def plot_pipeline_by_size(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    df = _pipelines_with(tables, "found_top1_lt150")
+    if df is None:
+        return None
+    bands = _height_bands(df)
+    detectors = list(dict.fromkeys(df["detector"]))
+    idents = list(dict.fromkeys(df["identifier"]))
+    palette = [SERIES[1], SERIES[0], SERIES[3], SERIES[4], SERIES[6]]
+    color = {i: palette[k % len(palette)] for k, i in enumerate(idents)}
+    fig, axes = plt.subplots(1, len(detectors), figsize=(5.2 * len(detectors), 4.6), sharey=True,
+                             squeeze=False)
+    for ax, det in zip(axes[0], detectors):
+        sub = df[df["detector"] == det].reset_index(drop=True)
+        x = np.arange(len(bands))
+        w = 0.8 / max(len(sub), 1)
+        for k, (_, r) in enumerate(sub.iterrows()):
+            vals = [r[f"found_top1_{b}"] for b, _ in bands]
+            xs = x + (k - (len(sub) - 1) / 2) * w
+            ax.bar(xs, vals, width=w * 0.92, color=color[r["identifier"]], label=str(r["identifier"]))
+            _bar_labels(ax, xs, vals, fontsize=6.5)
+        scanned = [int(sub[f"found_{b}"].max()) for b, _ in bands]
+        ax.set_xticks(x, [f"{lab}\nn = {n:,}" for (_, lab), n in zip(bands, scanned)], fontsize=8, color=TEXT)
+        ax.set_xlabel("Card height in the frame (px)")
+        ax.set_ylim(0, 1.08)
+        ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+        ax.grid(axis="x", visible=False)
+        ax.set_title(det, fontsize=10)
+    axes[0][0].set_ylabel("Top-1 on found cards")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.0, 0.94), ncol=len(labels),
+               frameon=False)
+    fig.suptitle("Detector + identifier: Top-1 on found cards by card height", x=0.0, ha="left",
+                 fontsize=11, fontweight="bold", color=TEXT)
+    fig.tight_layout(rect=(0, 0, 1, 0.88))
+    subtitle(fig, "Card height: the labelled card's height in the frame. n = cards scanned (found and "
+                  "identified) in each band; Top-1 is over those. Bands: benchmark.yaml "
+                  "evaluation.card_height_bands_px. Numbers: pipelines.csv (found_top1_<band>, found_<band>).")
+    return fig
+
+
+def plot_pipeline_by_orientation(tables: Path, raw: Path, info: dict) -> Optional[plt.Figure]:
+    df = _pipelines_with(tables, "found_top1_turned")
+    if df is None:
+        return None
+    fig, ax = plt.subplots(figsize=(7.5, 0.62 * len(df) + 1.4))
+    y = np.arange(len(df))
+    h = 0.38
+    for k, (c, n_col, lab, colr) in enumerate([
+            ("found_top1_upright", "found_upright", "Upright crop", SERIES[2]),
+            ("found_top1_turned", "found_turned", "Turned crop (almost all 180\u00b0)", SERIES[7])]):
+        ys = y + (k - 0.5) * h
+        ax.barh(ys, df[c], height=h * 0.92, color=colr, label=lab)
+        for yi, v, n in zip(ys, df[c], df[n_col]):
+            ax.text((v if v == v else 0) + 0.012, yi, f"{v:.0%}   n = {int(n):,}", va="center",
+                    fontsize=7, color=TEXT_2)
+    ax.set_yticks(y, df["label"], color=TEXT)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1.15)
+    ax.set_xticks([0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    ax.grid(axis="y", visible=False)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, borderaxespad=0.2)
+    ax.set_title("Detector + identifier: Top-1 on found cards by crop orientation", pad=24)
+    share = df.groupby("detector")["upright_share"].first()
+    subtitle(fig, "How the detector's crop is turned against the printed card ("
+                  + ", ".join(f"{d}: {v:.0%} upright" for d, v in share.items())
+                  + "). n = found cards in each group. Numbers: pipelines.csv "
+                    "(found_top1_upright / _turned, found_upright / _turned).")
     return fig
 
 
@@ -705,6 +815,8 @@ CHARTS: Dict[str, Callable[[Path, Path, dict], Optional[plt.Figure]]] = {
     "exhaustive_vs_shortlist": plot_exhaustive,
     "shortlist_misses": plot_shortlist_misses,
     "pipeline_accuracy": plot_pipeline_accuracy,
+    "pipeline_accuracy_by_size": plot_pipeline_by_size,
+    "pipeline_accuracy_by_orientation": plot_pipeline_by_orientation,
     "pipeline_latency_breakdown": plot_pipeline_latency,
     "pipeline_latency_vs_cards": plot_latency_vs_cards,
     "startup": plot_startup,
