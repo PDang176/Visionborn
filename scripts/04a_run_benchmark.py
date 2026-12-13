@@ -13,7 +13,7 @@ What runs (src/evaluation/harness.py does the work, one model in memory at a tim
   1. Identifiers on scripts/03c's corrupted crops (--source corrupted_cards).
      --identifiers: "all" (default), "live" (only those fast enough for live use: drops
      orb_exhaustive / sift_exhaustive), or a comma list. The *_exhaustive baselines take seconds
-     per card, so they get only the first --exhaustive-limit crops (default 50) and
+     per card, so they get only the first --exhaustive-limit crops (default 100) and
      --exhaustive-warmup warm-up calls; exhaustive.csv compares each with its shortlist version
      on exactly those crops.
   2. The same crops at every benchmark.yaml corruption_sweeps level (--sweep, default all four:
@@ -150,8 +150,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--scene-limit", type=int, default=None, help="use only the first N scenes")
     p.add_argument("--warmup", type=int, default=None,
                    help="untimed passes before timing (default benchmark.yaml warmup_frames)")
-    p.add_argument("--exhaustive-limit", type=int, default=50,
-                   help="crops for *_exhaustive identifiers (default 50; they take seconds each)")
+    p.add_argument("--exhaustive-limit", type=int, default=100,
+                   help="crops for *_exhaustive identifiers (default 100; they take seconds each)")
     p.add_argument("--exhaustive-warmup", type=int, default=1,
                    help="warm-up calls for *_exhaustive identifiers (default 1)")
     p.add_argument("--seed", type=int, default=0, help="sweep corruption seed (default 0)")

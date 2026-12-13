@@ -365,3 +365,100 @@ def test_util_modules_refuse_to_run_standalone():
                 "src.utils.timer", "src.evaluation.harness", "src.evaluation.metrics"):
         out = subprocess.run([sys.executable, "-m", mod], cwd=root, capture_output=True, text=True)
         assert out.returncode == 1 and "library module" in out.stderr, mod
+
+
+# ==============================================================================
+# Logistic fit, mean / ratio error bars, peak memory
+# ==============================================================================
+
+def test_logistic_fit_recovers_known_coefficients():
+    from src.evaluation.metrics import logistic_fit
+    rng = np.random.default_rng(0)
+    n = 20000
+    flags = rng.integers(0, 2, (n, 2)).astype(float)
+    X = np.column_stack([np.ones(n), flags])
+    true_beta = np.array([1.0, -2.0, 0.5])
+    y = (rng.random(n) < 1 / (1 + np.exp(-X @ true_beta))).astype(float)
+    np.testing.assert_allclose(logistic_fit(X, y), true_beta, atol=0.1)
+
+
+def test_logistic_fit_stays_finite_under_perfect_separation():
+    from src.evaluation.metrics import logistic_fit
+    # A flag present only on crops that all pass: unpenalized, its coefficient runs to infinity
+    X = np.column_stack([np.ones(40), np.r_[np.ones(5), np.zeros(35)]])
+    y = np.r_[np.ones(5), (np.arange(35) % 2).astype(float)]
+    beta = logistic_fit(X, y)
+    assert np.isfinite(beta).all()
+    assert beta[1] > 0  # the flag still reads as helping
+
+
+def test_logistic_fit_intercept_only_is_log_odds():
+    from src.evaluation.metrics import logistic_fit
+    y = np.r_[np.ones(30), np.zeros(10)]
+    beta = logistic_fit(np.ones((40, 1)), y)
+    assert beta[0] == pytest.approx(np.log(30 / 10), abs=1e-6)
+
+
+def test_mean_ci_brackets_mean_and_is_reproducible():
+    from src.evaluation.metrics import mean_ci
+    values = np.r_[np.ones(70), np.zeros(30)]
+    lo, hi = mean_ci(values)
+    assert lo <= 0.7 <= hi
+    assert 0.55 < lo < 0.7 < hi < 0.85
+    assert mean_ci(values) == (lo, hi)  # fixed seed
+
+
+def test_mean_ci_constant_values_have_zero_width():
+    from src.evaluation.metrics import mean_ci
+    assert mean_ci(np.ones(25)) == (1.0, 1.0)
+
+
+def test_mean_ci_clusters_widen_the_interval():
+    from src.evaluation.metrics import mean_ci
+    # 10 scenes of 10 cards; each scene is all right or all wrong, so the rows aren't independent
+    values = np.repeat(np.r_[np.ones(6), np.zeros(4)], 10)
+    scenes = np.repeat(np.arange(10), 10)
+    lo_rows, hi_rows = mean_ci(values)
+    lo_scenes, hi_scenes = mean_ci(values, clusters=scenes)
+    assert hi_scenes - lo_scenes > hi_rows - lo_rows
+
+
+def test_mean_ci_empty_is_nan():
+    from src.evaluation.metrics import mean_ci
+    lo, hi = mean_ci(np.array([]))
+    assert np.isnan(lo) and np.isnan(hi)
+
+
+def test_ratio_ci_brackets_pooled_ratio():
+    from src.evaluation.metrics import ratio_ci
+    num = np.array([3, 4, 2, 5, 4, 3, 5, 1])
+    den = np.array([4, 5, 3, 5, 5, 4, 6, 2])
+    lo, hi = ratio_ci(num, den)
+    assert lo <= num.sum() / den.sum() <= hi
+    assert ratio_ci(num, den) == (lo, hi)
+
+
+@pytest.mark.filterwarnings("ignore:All-NaN slice encountered:RuntimeWarning")
+def test_ratio_ci_zero_denominator_is_nan():
+    from src.evaluation.metrics import ratio_ci
+    lo, hi = ratio_ci(np.zeros(5), np.zeros(5))
+    assert np.isnan(lo) and np.isnan(hi)
+
+
+@pytest.mark.parametrize("device", [None, "cpu"])
+def test_peak_memory_is_none_off_gpu(device):
+    from src.evaluation.metrics import peak_memory_mb, reset_peak_memory
+    reset_peak_memory(device)  # no-op, must not raise
+    assert peak_memory_mb(device) is None
+
+
+def test_peak_memory_on_cuda_when_available():
+    import torch
+    from src.evaluation.metrics import peak_memory_mb, reset_peak_memory
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    reset_peak_memory("cuda")
+    x = torch.zeros(1024, 1024, device="cuda")  # 4 MB
+    peak = peak_memory_mb("cuda")
+    del x
+    assert peak is not None and peak >= 4.0

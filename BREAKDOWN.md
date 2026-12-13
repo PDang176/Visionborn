@@ -1,17 +1,62 @@
-<!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
+<!-- markdownlint-configure-file { "MD024": { "siblings_only": true }, "MD033": { "allowed_elements": ["a"] } } -->
 
 # Visionborn pipeline breakdown
 
 This document covers how each card-recognition pipeline runs, which files it creates and uses, how its output is scored, and how the pipelines compare on speed and accuracy on this machine.
 
-**Measured on:** AMD Ryzen (Zen 3), 12 threads, NVIDIA RTX 3060 Ti (8 GB). Python 3.14, OpenCV 5.0, FAISS 1.16, torch `2.15.0+cu132` (CUDA 13.2). §2–§7.4 were measured by hand on 2026-11-17; the model sizes (§2.6), tests (§2.7) and the full benchmark run (§7.5–7.6) on 2026-12-08. Where a later section quotes a newer figure, the full run's is the one to trust.
+**Measured on:** AMD Ryzen (Zen 3), 12 threads, NVIDIA RTX 3060 Ti (8 GB). Python 3.14, OpenCV 5.0, FAISS 1.16, torch `2.15.0+cu132` (CUDA 13.2). §2–§7.4 were measured by hand on 2026-11-17; the model sizes (§2.6) and the full benchmark run (§7.5–7.6) on 2026-12-08; the test counts (§2.7) on 2026-12-12. Where a later section quotes a newer figure, the full run's is the one to trust.
 
 - `dinov3` and `radio` run on the **GPU** (CUDA, FP16). `dinov3_cpu` and `radio_cpu` are the same identifiers forced onto the CPU (FP32), for a side-by-side comparison (§6.4). All four were measured back to back in one session with nothing else running.
 - Everything else (`classical`, `phash`, `sift`, `orb`, `ocr`, FAISS search) is **CPU-only by design**: OpenCV is not a CUDA build, FAISS is `faiss-cpu`, and RapidOCR uses CPU onnxruntime. Only the PyTorch models can use a GPU.
 
 **Measured with:** 150 reference cards (every ~22nd non-location card). Each card was shrunk to a given height and then rectified back to 360×503, which simulates a card that many pixels tall in a 1080p frame. A synthetic 1080p table of 5 cards was also run through the detector. These images are clean: no glare, blur, sleeves or perspective tilt. Real webcam footage will score lower; measuring that is the job of `04a_run_benchmark.py` and its corruption sweeps (§7.5). Its first full run (2026-12-08) is in §7.6, compared with the earlier smoke run.
 
+## Contents
+
+- [1. Overview](#sec-1)
+- [2. Files: what exists and what it does](#sec-2)
+  - [2.1 Scripts (`scripts/`), run in order](#sec-2-1)
+  - [2.2 Library code (`src/`)](#sec-2-2)
+  - [2.3 Configs (`configs/`)](#sec-2-3)
+  - [2.4 Catalog data (not in git)](#sec-2-4)
+  - [2.5 Models (`models/`)](#sec-2-5)
+  - [2.6 Model sizes](#sec-2-6)
+  - [2.7 Tests (`tests/`)](#sec-2-7)
+- [3. Lookup indices (`data/indices/`)](#sec-3)
+  - [3.1 What an index is and why each identifier needs one](#sec-3-1)
+  - [3.2 `phash_table.npz`: perceptual-hash table](#sec-3-2)
+  - [3.3 `sift.pkl` / `orb.pkl`: per-card keypoints and descriptors](#sec-3-3)
+  - [3.4 `sift.faiss` / `orb.faiss` + `.ids.npy`: global descriptor index (shortlist)](#sec-3-4)
+  - [3.5 `dinov3.faiss` / `radio.faiss` + `.ids.npy` + `.meta.json`: embedding indices](#sec-3-5)
+  - [3.6 Alignment and staleness checks](#sec-3-6)
+- [4. Setup pipeline](#sec-4)
+  - [`01_ingest_catalog.py`: catalog → database + images](#sec-4-01-ingest-catalog)
+  - [`02a_build_indices.py`: reference images → lookup indices](#sec-4-02a-build-indices)
+  - [`02b_generate_detector_scenes.py` / `02c_train_yolo_obb.py`: scans → detector](#sec-4-02b-generate-detector-scenes)
+  - [`03c_generate_corrupted_cards.py`: scans → corrupted crops](#sec-4-03c-generate-corrupted-cards)
+- [5. Stage 1: detectors](#sec-5)
+  - [`classical`: contour detector (`src/detection/classical.py`)](#sec-5-classical)
+  - [`yolo_obb`: learned oriented-box detector (`src/detection/yolo_obb.py`)](#sec-5-yolo-obb)
+- [6. Stage 2: identifiers, and how each is scored](#sec-6)
+  - [6.1 `ocr`: read the name (`src/identification/ocr.py`)](#sec-6-1)
+  - [6.2 `phash`: whole-card perceptual hash (`src/identification/phash.py`)](#sec-6-2)
+  - [6.3 `sift` / `orb`: local keypoints + geometric verification (`src/identification/features.py`)](#sec-6-3)
+  - [6.4 `dinov3` / `radio`: foundation-model embeddings (`src/identification/foundation.py`)](#sec-6-4)
+- [7. Comparison](#sec-7)
+  - [7.1 How the comparison is scored](#sec-7-1)
+  - [7.2 Accuracy](#sec-7-2)
+  - [7.3 Latency and cost](#sec-7-3)
+  - [7.4 Summary of trade-offs](#sec-7-4)
+  - [7.5 Benchmark (`04a_run_benchmark.py` on `src/evaluation/`)](#sec-7-5)
+  - [7.6 Results: full run vs. smoke run](#sec-7-6)
+  - [7.7 Cold startup and RAM (`04b_measure_startup.py`)](#sec-7-7)
+- [8. Live use (`03b_live_sandbox.py`)](#sec-8)
+  - [8.1 Comparing identifiers live (the default)](#sec-8-1)
+- [9. Not done yet](#sec-9)
+
 ---
+
+<a id="sec-1"></a>
 
 ## 1. Overview
 
@@ -43,7 +88,11 @@ At 30 fps, each frame has a **33 ms budget**. The detector, pHash and, on the GP
 
 ---
 
+<a id="sec-2"></a>
+
 ## 2. Files: what exists and what it does
+
+<a id="sec-2-1"></a>
 
 ### 2.1 Scripts (`scripts/`), run in order
 
@@ -59,6 +108,8 @@ At 30 fps, each frame has a **33 ms budget**. The detector, pHash and, on the GP
 | `04a_run_benchmark.py` | Benchmarks every identifier on the 03c crops (plain and at every corruption sweep level) and every detector + identifier pair on the 02b test scenes. Compares startup, detect, identify and end-to-end latency, accuracy and GPU memory. Saves each run as it finishes; `--resume` carries on after an interruption (§7.5) | `results/raw_logs/<run>/`, `results/summary_tables/<run>/` |
 | `04b_measure_startup.py` | Cold startup and RAM of every model, each loaded in its own fresh Python process with nothing paid ahead, repeated in shuffled order. Times interpreter, imports, GPU setup, catalog, model load and first call; records RAM (`psutil`) and GPU memory. Compares each GPU model with its `*_cpu` twin, including how many cards until the GPU pays off (§7.7) | `results/raw_logs/<run>/startup/`, `results/summary_tables/<run>/startup_cold*.csv` |
 | `05_generate_plots.py` | 14 charts from a benchmark run (`04a`) and the newest `04b` run: accuracy (Top-1 and Top-5), latency, sweeps, corruption effects, shortlist, pipelines, start-up and memory (§7.5) | `results/figures/<run>/` |
+
+<a id="sec-2-2"></a>
 
 ### 2.2 Library code (`src/`)
 
@@ -85,6 +136,8 @@ At 30 fps, each frame has a **33 ms budget**. The detector, pHash and, on the GP
 
 The `utils/` and `evaluation/` modules are libraries only. Running one directly (`python src/utils/timer.py` or `python -m src.utils.timer`) exits at once with an error that says to import it instead. `test_evaluation.py` checks this.
 
+<a id="sec-2-3"></a>
+
 ### 2.3 Configs (`configs/`)
 
 | File | Holds |
@@ -95,6 +148,8 @@ The `utils/` and `evaluation/` modules are libraries only. Running one directly 
 | `corruption.yaml` | Corruptions and their strengths shared by `02b` scenes and `03c` crops: covering, sleeves, glare, shadow, lighting, camera damage |
 | `generate.yaml` | Synthetic dataset sizes, seeds and scene composition for `02b` and `03c` |
 | `train.yaml` | `02c` training: epochs, patience, batch, workers, augmentation |
+
+<a id="sec-2-4"></a>
 
 ### 2.4 Catalog data (not in git)
 
@@ -108,6 +163,8 @@ The `utils/` and `evaluation/` modules are libraries only. Running one directly 
 
 The lookup indices built from these are in §3.
 
+<a id="sec-2-5"></a>
+
 ### 2.5 Models (`models/`)
 
 | Path | What | Used by |
@@ -118,6 +175,8 @@ The lookup indices built from these are in §3.
 | `best.pt` | Lorcana YOLO26n OBB weights from `scripts/02c_train_yolo_obb.py` (30 epochs on 7,000 scenes; tracked in git) | `yolo_obb` |
 
 `best_continue.pt`, `best_mac.pt` and `best_windows.pt` are other checkpoints of the same YOLO26n-OBB model (5.7 MB each). Nothing loads them by default.
+
+<a id="sec-2-6"></a>
 
 ### 2.6 Model sizes
 
@@ -167,9 +226,11 @@ Weights are stored and kept in FP32. On CUDA the forward pass runs under FP16 au
 - **GPU memory is not a limit:** the full live set on the GPU (`yolo_obb` + `dinov3` + `radio`) holds under 0.5 GiB resident and peaks under 0.55 GiB, plus the CUDA context. On the Mac's unified memory this comes out of system RAM, so `sift` and `radio` are the two worth watching there.
 - **Per-run figures:** `04a_run_benchmark.py` logs peak GPU memory for every run (`peak_gpu_mb` in `identifiers.csv` and `pipelines.csv`, §7.5). The smoke run and the full run both matched the peaks above (DINOv3 94 MiB, RADIO 396 MiB).
 
+<a id="sec-2-7"></a>
+
 ### 2.7 Tests (`tests/`)
 
-`pytest` runs **193 passed, 1 failed, 1 skipped** on this machine (2026-12-08, ~2.5 min, most of it `test_yolo_detector.py`). The failure is `test_yolo_detector.py::test_recall`: recall 0.930 against the 0.95 bar (§5). The skip is `test_real_mps_round_trip`, which needs an Apple Silicon GPU; on a Mac, `test_real_cuda_round_trip` is skipped instead.
+`pytest` runs **295 passed, 1 failed, 1 skipped** on this machine (2026-12-12, ~3.3 min, most of it `test_yolo_detector.py`). The failure is `test_yolo_detector.py::test_recall`: recall 0.930 against the 0.95 bar (§5). The skip is `test_real_mps_round_trip`, which needs an Apple Silicon GPU; on a Mac, `test_real_cuda_round_trip` is skipped instead.
 
 | File | Checks |
 | --- | --- |
@@ -179,10 +240,13 @@ Weights are stored and kept in FP32. On CUDA the forward pass runs under FP16 au
 | `test_indices.py` | Every real index lines up 1-to-1 with the SQLite ids and matches the current config; every loader fails cleanly on a missing, stale or misaligned file (§3.6); `FoundationIdentifier(device="cpu")` forces CPU + FP32, overrides the config, and asking for a missing GPU raises |
 | `test_ocr_crops.py` | OCR reads an exact reference crop; the title box lines up in every set and for locations (writes `results/test_ocr_crops/name_crops.png`); ≥90% Top-1 at 503 and 300 px |
 | `test_homography.py` | `order_corners` handles every corner permutation and near-45° cards; `warp_card` keeps an upright card, undoes perspective skew, turns sideways cards portrait and rejects a degenerate quad |
+| `test_classical.py` | `classical` on synthetic frames (light cards on a dark table, no data needed): one card at 0°, 20° and −35° is found with IoU > 0.9 and warped to 360×503; several cards come back largest first; a sideways card comes out portrait; nothing for a `None` / empty frame, a blank table, a square, a speck below `min_contour_area_ratio` or a near-full-frame box; `detect_width` still returns full-resolution quads and bbox; `edge_detection` returns every `STEP_NAMES` image; overlapping cards go through occlusion masking |
+| `test_occlusion.py` | Occlusion masking (§5) on synthetic stacked cards: `stacking_pairs` finds the top card in either input order and ignores separate cards, a 2 px overlap and fewer than two quads; `edge_visibility` scores the top card's edge higher and is `None` when an outline never enters the other quad; `crop_homography` maps the quad onto the crop corners; `mask_overlapping_cards` blacks out the lower card's hidden corner (`visible_fraction`, `visible_mask`, `occluded_by`) and leaves the top card untouched |
 | `test_corruptions.py` | Every corruption keeps shape and dtype and changes the image; seeds reproduce; occlusion covers the exact ratio |
 | `test_synthetic.py` | `02b` scenes: exact OBB labels, rounded corners, card-free scenes, overlap limits, reproducible scenes |
 | `test_yolo_detector.py` | `yolo_obb` on the held-out 1,500 test scenes: precision ≥ 0.97, recall ≥ 0.95, mean IoU ≥ 0.88, ≤ 5% of empty scenes with detections. Skips without weights; `--model` picks other weights |
-| `test_evaluation.py` | `StageTimer`, the metrics and the harness's rows on stand-in models (no data needed); startup times for identifiers and detectors; one model load serving several sources; skipping saved runs; util / evaluation modules refusing to run on their own; per-corruption Top-1 separating co-occurring corruptions; `04b`'s model lists matching the harness; `exhaustive.csv` comparing on the same crops; bootstrap error bars (fixed seed, wider when resampling whole scenes); shortlist recall and where misses happen |
+| `test_evaluation.py` | `StageTimer`, the metrics and the harness's rows on stand-in models (no data needed); startup times for identifiers and detectors; one model load serving several sources; skipping saved runs; util / evaluation modules refusing to run on their own; per-corruption Top-1 separating co-occurring corruptions; `04b`'s model lists matching the harness; `exhaustive.csv` comparing on the same crops; bootstrap error bars (fixed seed, wider when resampling whole scenes); shortlist recall and where misses happen; `logistic_fit` recovers known coefficients, stays finite under perfect separation and gives the log-odds intercept-only; `mean_ci` / `ratio_ci` bracket the estimate, reproduce, widen with clusters and are NaN on empty or zero-denominator input; `peak_memory_mb` is `None` off the GPU (a CUDA check runs when one exists) |
+| `test_ocr_text.py` | `ocr`'s text handling without loading RapidOCR (`_read` stubbed, tiny fixed catalog): `_clean_name` on 12 inputs (cost / stat digits, accents, curly apostrophes, punctuation, empty); `_distance` charges `PREFIX_PENALTY` for a subtitle-less read and still prefers a complete name; `identify` is confident on an exact read or one-edit misread, not on a tie ("mickey mouse") or a far read, returns nothing for an unreadable banner, and caps at the catalog size; locations use their own name box |
 | `test_phash.py` | On the real index: each of 12 reference scans (non-location, spread over the catalog) finds its own hash at distance 0 and is Top-1 by name and confident; scores and `confident` follow the Hamming distances; exactly `top_k` results; a 180 px or grayscale crop gives the same card; repeat calls agree; random noise isn't confident |
 | `test_features.py` | SIFT and ORB (shortlist) on the real indices: the same 12 scans come back Top-1 by name and confident; inliers, ratio-test matches, votes and scores line up with the predictions; `top_k` caps them; a 300 px crop gives the same card; a blank crop returns nothing; ORB exhaustive search agrees with the shortlist (one card, ~8 s) |
 | `test_foundation.py` | DINOv3 and RADIO on the real weights and indices, on `benchmark.yaml`'s device: the 12 scans are Top-1 by name, match themselves at cosine ≥ 0.98 and are confident; scores are the cosine similarities and `confident` follows `min_similarity`; a 180 px crop gives the same card; embeddings are unit length and fit the index; batched and single embeddings agree (cosine ≥ 0.999); GPU and CPU agree (cosine ≥ 0.99, same Top-1) |
@@ -191,7 +255,11 @@ Weights are stored and kept in FP32. On CUDA the forward pass runs under FP16 au
 
 ---
 
+<a id="sec-3"></a>
+
 ## 3. Lookup indices (`data/indices/`)
+
+<a id="sec-3-1"></a>
 
 ### 3.1 What an index is and why each identifier needs one
 
@@ -220,6 +288,8 @@ DINOv3/RADIO build times are estimated from the measured throughput of a batch o
 
 Before any representation is computed, every reference scan is resized to the rectified size (360×503). That way, each index describes exactly what the detector will hand the identifier at query time. Location scans are already portrait (sideways), matching the detector's warp, so they are used as-is.
 
+<a id="sec-3-2"></a>
+
 ### 3.2 `phash_table.npz`: perceptual-hash table
 
 **What it is:** a compressed NumPy archive with three arrays:
@@ -233,6 +303,8 @@ Before any representation is computed, every reference scan is resized to the re
 **What it does at query time:** `phash` hashes the crop the same way, compares it with all 3,365 rows in one NumPy operation, and counts differing bits (the Hamming distance). The fewest differing bits wins.
 
 **Why it's used:** it is the cheapest possible whole-card comparison: 41 KB on disk, ~1 ms per query, no model and no search structure (64 bits × 3,365 cards is small enough to check every row). That makes it the baseline for the benchmark and a fast first pass. The price is that a crop shifted by a few pixels, or glare, flips bits too (§6.2).
+
+<a id="sec-3-3"></a>
 
 ### 3.3 `sift.pkl` / `orb.pkl`: per-card keypoints and descriptors
 
@@ -264,6 +336,8 @@ A **keypoint** is a distinctive spot on the card, such as a corner or a blob of 
 - Keypoints are stored as plain `float32` rows instead of OpenCV `KeyPoint` objects. Millions of Python objects would make the pickle much bigger and slow to load.
 - It is the only file `*_exhaustive` mode needs, which makes it the ground truth the shortlist is checked against.
 
+<a id="sec-3-4"></a>
+
 ### 3.4 `sift.faiss` / `orb.faiss` + `.ids.npy`: global descriptor index (shortlist)
 
 **What it is:**
@@ -277,6 +351,8 @@ A **keypoint** is a distinctive spot on the card, such as a corner or a blob of 
 **What it does at query time:** this is the **candidate** half of `sift` / `orb` in `shortlist` mode. Each of the query's ~500 descriptors looks up its single nearest neighbour among all 1.68 M reference descriptors, searching only the 2 nearest clusters (`features.index_nprobe`). Each neighbour votes for the card it belongs to, via `.ids.npy`. The 10 most-voted cards (`features.shortlist_size`) go on to RANSAC verification against the `.pkl`.
 
 **Why it's used:** verification is accurate but costs a few milliseconds per card. Running it on all 3,365 cards (`exhaustive` mode) takes 8–20 s per query. One approximate nearest-neighbour search over all descriptors narrows that to 10 cards in 4–20 ms, so `orb` drops to ~30 ms and `sift` to ~80–105 ms. On the test set, the true card was in the shortlist for 50 of 50 queries. Being approximate is fine here, because RANSAC re-checks every shortlisted card exactly.
+
+<a id="sec-3-5"></a>
 
 ### 3.5 `dinov3.faiss` / `radio.faiss` + `.ids.npy` + `.meta.json`: embedding indices
 
@@ -295,6 +371,8 @@ An **embedding** is a neural network's summary of a whole image as a vector. Vis
 - **Exact flat search instead of IVF:** 3,365 vectors is tiny. Checking every row takes well under 1 ms, so an approximate index would add error for no speed gain. Nearly all the identifier's time is the network's forward pass, not the search.
 - **`.meta.json`:** an embedding depends on the model and on exactly how the crop was resized before the model saw it. If `benchmark.yaml`'s input size or `camera.yaml`'s rectified size changes, old embeddings no longer match new queries. That wouldn't crash; accuracy would just quietly drop. The sidecar lets the identifier detect this and refuse to load.
 - **One index serves every device:** embeddings from FP16 on CUDA, FP32 on Apple MPS or FP32 on CPU differ only by rounding, so there is no separate GPU or CPU index. `dinov3` and `dinov3_cpu` load the same `dinov3.faiss`. The current files were built on the CPU and scored identically when queried from the GPU (§7.2). `.meta.json` deliberately records no device or precision, because neither makes an index stale.
+
+<a id="sec-3-6"></a>
 
 ### 3.6 Alignment and staleness checks
 
@@ -330,7 +408,11 @@ Every index row must point at the right card. A misaligned file doesn't crash; i
 
 ---
 
+<a id="sec-4"></a>
+
 ## 4. Setup pipeline
+
+<a id="sec-4-01-ingest-catalog"></a>
 
 ### `01_ingest_catalog.py`: catalog → database + images
 
@@ -341,13 +423,19 @@ Every index row must point at the right card. A misaligned file doesn't crash; i
 
 Result: 3,365 cards (one image returns 404 Not Found on the server) and 2,652 distinct names. A re-run with images present takes a few seconds; a first download takes several minutes.
 
+<a id="sec-4-02a-build-indices"></a>
+
 ### `02a_build_indices.py`: reference images → lookup indices
 
 Builds the files described in §3, one `--index` at a time or all of them. `dinov3` and `radio` embed in batches of 16 on whatever `get_device()` picks. The script prints the device, and frees the model and GPU cache before the next model loads.
 
+<a id="sec-4-02b-generate-detector-scenes"></a>
+
 ### `02b_generate_detector_scenes.py` / `02c_train_yolo_obb.py`: scans → detector
 
 `02b` renders 7,000 / 1,500 / 1,500 labelled train / val / test scenes (`generate.yaml`, `corruption.yaml`); `02c` trains `models/best.pt` on them (`train.yaml`). See `yolo_obb` in §5.
+
+<a id="sec-4-03c-generate-corrupted-cards"></a>
 
 ### `03c_generate_corrupted_cards.py`: scans → corrupted crops
 
@@ -355,7 +443,11 @@ Builds the files described in §3, one `--index` at a time or all of them. `dino
 
 ---
 
+<a id="sec-5"></a>
+
 ## 5. Stage 1: detectors
+
+<a id="sec-5-classical"></a>
 
 ### `classical`: contour detector (`src/detection/classical.py`)
 
@@ -384,6 +476,8 @@ Builds the files described in §3, one `--index` at a time or all of them. `dino
 - It needs a plain, contrasting background. Touching cards or busy wood grain can merge or be missed.
 - On small cards (~180 px tall), the outline can include a few pixels of table. That shifts pHash noticeably.
 
+<a id="sec-5-yolo-obb"></a>
+
 ### `yolo_obb`: learned oriented-box detector (`src/detection/yolo_obb.py`)
 
 #### How it runs
@@ -410,6 +504,8 @@ Builds the files described in §3, one `--index` at a time or all of them. `dino
 
 ---
 
+<a id="sec-6"></a>
+
 ## 6. Stage 2: identifiers, and how each is scored
 
 All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
@@ -424,6 +520,8 @@ All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
 | `phash` | Hamming distance of 64-bit hash (low = good) | 1 − bits ÷ 64 | best distance ≤ 14 bits | `phash.max_hamming_distance: 14` |
 | `sift` / `orb` | RANSAC inlier count (high = good) | min(1, inliers ÷ 50) | any card reached ≥ 8 inliers; cards below 8 aren't returned at all | `features.min_inliers: 8` |
 | `dinov3` / `radio` | Cosine similarity of embeddings (high = good) | cosine similarity | Top-1 ≥ 0.80 | `foundation.<model>.min_similarity: 0.80` |
+
+<a id="sec-6-1"></a>
 
 ### 6.1 `ocr`: read the name (`src/identification/ocr.py`)
 
@@ -445,6 +543,8 @@ All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
 - A few full-art frames print the name outside the title box.
 - It can never tell reprints apart.
 
+<a id="sec-6-2"></a>
+
 ### 6.2 `phash`: whole-card perceptual hash (`src/identification/phash.py`)
 
 1. Converts the crop to grayscale.
@@ -461,6 +561,8 @@ All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
 
 - **Sensitive to crop alignment.** A 180 px card cut 7 px too wide moved 12 bits and matched the wrong card, which was reported as confident.
 - It will also be sensitive to glare, sleeves and lighting.
+
+<a id="sec-6-3"></a>
 
 ### 6.3 `sift` / `orb`: local keypoints + geometric verification (`src/identification/features.py`)
 
@@ -491,6 +593,8 @@ All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
 - Large indices (SIFT ~500 MB).
 - SIFT is ~3× slower than ORB.
 - Reprints with the same art verify equally well.
+
+<a id="sec-6-4"></a>
 
 ### 6.4 `dinov3` / `radio`: foundation-model embeddings (`src/identification/foundation.py`)
 
@@ -544,7 +648,11 @@ All identifiers take a 360×503 BGR crop and return `IdentificationResult`:
 
 ---
 
+<a id="sec-7"></a>
+
 ## 7. Comparison
+
+<a id="sec-7-1"></a>
 
 ### 7.1 How the comparison is scored
 
@@ -559,6 +667,8 @@ For each of the 150 sample cards at each simulated height:
 - **5-card table:** a synthetic 1080p green table with five 320 px cards, through `classical` and then the identifier; cards named correctly and total identification time. The `dinov3` / `radio` rows (GPU and `_cpu`) time 5 sequential `identify()` calls, as the sandbox's background process makes them.
 
 Exhaustive modes were run on a 12-card sample at 300 and 180 px only, because each query takes 8–40 s.
+
+<a id="sec-7-2"></a>
 
 ### 7.2 Accuracy
 
@@ -576,6 +686,8 @@ Exhaustive modes were run on a 12-card sample at 300 and 180 px only, because ea
 | `sift_exhaustive` (n=12) | — / 100 / 100% | 100% | 100% | 0% |
 
 **Reading this table:** on clean reference crops, every image-based identifier is perfect, so **this test does not separate them**. It only shows that each one works end to end, that FP16 on the GPU costs no accuracy, and that OCR depends on card size. The OCR @ 180 px figure swings between runs (48.6% in an earlier run, 35.3% now); treat it as "unusable" rather than as a precise number. Separating the image methods needs real footage and the corruption sweeps (blur, tilt, glare, occlusion) in `benchmark.yaml`. The full benchmark run (§7.6) does separate them on the sweeps.
+
+<a id="sec-7-3"></a>
 
 ### 7.3 Latency and cost
 
@@ -596,6 +708,8 @@ Start-up is the full run's `load_ms` (§7.6): building the model and loading its
 
 On the GPU, DINOv3 and RADIO are now the **fastest identifiers after pHash**, and they have the tightest p95 of the useful options. Their cost doesn't depend on image content, unlike SIFT/ORB, whose verification time varies with how many keypoints match.
 
+<a id="sec-7-4"></a>
+
 ### 7.4 Summary of trade-offs
 
 | | Best at | Main risk | Use it for |
@@ -608,6 +722,8 @@ On the GPU, DINOv3 and RADIO are now the **fastest identifiers after pHash**, an
 | `sift` | Strongest keypoint matching | 3× ORB's time, 500 MB index | When ORB fails to verify |
 | `ocr` | Independent of art | Card size ≥ ~250 px required; can't split reprints | Tie-breaker or cross-check on large cards |
 | `*_exhaustive` | Ground truth for the shortlist | Seconds per card | Validating shortlist settings offline |
+
+<a id="sec-7-5"></a>
 
 ### 7.5 Benchmark (`04a_run_benchmark.py` on `src/evaluation/`)
 
@@ -625,7 +741,7 @@ python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
 
 **What the full run does:**
 
-1. Every identifier (`--identifiers all`, the default) on the 2,000 crops from 03c, except the two `*_exhaustive` baselines: they take seconds per card, so they run on only the first `--exhaustive-limit` crops (default 50) with `--exhaustive-warmup` warm-up calls (default 1), adding about 20–30 min. `--identifiers live` leaves them out. The 2026-12-08 full run predates this default and used `live`.
+1. Every identifier (`--identifiers all`, the default) on the 2,000 crops from 03c, except the two `*_exhaustive` baselines: they take seconds per card, so they run on only the first `--exhaustive-limit` crops (default 100) with `--exhaustive-warmup` warm-up calls (default 1), adding about 40–55 min. `--identifiers live` leaves them out. The 2026-12-08 full run predates this default and used `live`.
 2. The same crops at every non-zero `benchmark.yaml corruption_sweeps` level (`--sweep`, default all of blur, tilt, glare, occlusion). The plain run counts as level 0. Each model loads once for its plain run and all its sweep levels. `--sweep-identifiers` defaults to the identifiers minus the `*_cpu` baselines, which match the GPU model's accuracy at ~10× the time.
 3. `--detectors` (default `classical,yolo_obb`) × `--pipeline-identifiers` (default `none,phash,orb,dinov3`; `none` scores the detector alone) on the 1,500 test scenes from 02b.
 
@@ -636,7 +752,7 @@ python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
 | `raw_logs/<run>/<source>__<pipeline>.{cards,frames}.csv`, `.meta.json` | Raw rows of every run (see below) |
 | `summary_tables/<run>/identifiers.csv` | Identifiers on the plain crops: Top-1/5 by id and name with error bars (`top1_lo` / `top1_hi`), `confident` calibration, for `sift` / `orb` `shortlist_recall` and where misses happened (`miss_not_shortlisted` / `miss_after_shortlist`), median / p95 / mean ms, fps, `load_ms`, `first_call_ms`, peak GPU memory, errors |
 | `sweeps.csv`, `sweeps_top1.csv`, `sweeps_top5.csv` | Accuracy (Top-1 and Top-5 with error bars) and latency per identifier × corruption × level; Top-1 and Top-5 as wide tables (identifier × level) |
-| `exhaustive.csv` | `sift` / `orb` (shortlist) vs. their `*_exhaustive` baseline on exactly the same 50 crops: Top-1 by id and name, how often both pick the same card, how many crops only one of them got right, median ms and speed-up. Shows what the shortlist costs in accuracy |
+| `exhaustive.csv` | `sift` / `orb` (shortlist) vs. their `*_exhaustive` baseline on exactly the same 100 crops (`--exhaustive-limit`): Top-1 by id and name, how often both pick the same card, how many crops only one of them got right, median ms and speed-up. Shows what the shortlist costs in accuracy |
 | `corruptions.csv` | Top-1 per identifier × 03c corruption on the plain crops: with vs. without, the raw difference, and `adjusted_effect` (a logistic regression over every corruption flag, so co-occurring corruptions are held apart), plus a `(none)` row for clean crops. Built from the raw logs joined to `labels.csv`, so it needs no extra run |
 | `detectors.csv` | Precision and recall with error bars (resampling whole scenes), mean IoU, false detections on card-free scenes, detect ms, startup |
 | `pipelines.csv` | Detector + identifier: detector recall and end-to-end Top-1 with error bars (resampling whole scenes), end-to-end Top-5 (found **and** named right), Top-1 on found cards only, detect / identify / total ms per frame, end-to-end fps, total startup, peak memory |
@@ -689,6 +805,8 @@ runs = h.run_identifiers(["phash", "dinov3"],
 runs += h.run_pipelines(["yolo_obb"], [None, "dinov3"], load_scenes(db, "test"))
 for r in runs: r.save()
 ```
+
+<a id="sec-7-6"></a>
 
 ### 7.6 Results: full run vs. smoke run
 
@@ -761,6 +879,8 @@ for r in runs: r.save()
 - **Startup:** `yolo_obb` 0.24 s load + 1.28 s first frame. `radio` is the slowest identifier to load (1.35 s). `phash` loads in 18 ms.
 - **Peak GPU memory:** `dinov3` 94 MiB, `radio` 396 MiB, `yolo_obb` 20 MiB, `yolo_obb + dinov3` 104 MiB.
 
+<a id="sec-7-7"></a>
+
 ### 7.7 Cold startup and RAM (`04b_measure_startup.py`)
 
 `04a` deliberately hides the one-off costs (§7.5). `04b` measures them: every measurement is a new Python process that loads exactly one model, with nothing imported or set up ahead.
@@ -782,6 +902,8 @@ python scripts/04b_measure_startup.py --between-runs "<command that empties the 
 **First smoke run** (2026-12-12, 2 repeats, warm cache, not a full run): shared imports are ~2.2 s for every model. CUDA context setup is only ~95 ms; the GPU's real extra cost lands in the first call (`yolo_obb` ~2.5 s, `dinov3` ~0.2 s vs. 0.05 s on the CPU). `dinov3` and `dinov3_cpu` both spend ~3.7 s in `load_ms`, mostly importing transformers. `dinov3` on the GPU starts ~0.26 s later than `dinov3_cpu` and paid that back after **11 cards**. `yolo_obb` adds ~1.1 GiB of RAM (Ultralytics), `dinov3` ~0.6 GiB on the GPU path vs. ~0.3 GiB on the CPU path. A full run is still to do (§9).
 
 ---
+
+<a id="sec-8"></a>
 
 ## 8. Live use (`03b_live_sandbox.py`)
 
@@ -822,6 +944,8 @@ python scripts/03b_live_sandbox.py --mode full       --image tests/images
 
 **Card size matters most.** Keep each card at least ~300 px tall in a 1080p frame (about a quarter of the frame height). Below ~220 px, OCR loses the version line and pHash becomes sensitive to the detector's crop edges.
 
+<a id="sec-8-1"></a>
+
 ### 8.1 Comparing identifiers live (the default)
 
 Without `--identifier`, the sandbox loads every identifier except the `*_exhaustive` baselines, whose passes take 40 s to 2 min: `ocr`, `phash`, `sift`, `orb`, `dinov3`, `radio`, `dinov3_cpu` and `radio_cpu`. It runs them all on the same crops, so you can see what each one reads and how long it takes on real camera footage.
@@ -844,10 +968,12 @@ Use it to spot which identifiers disagree on real footage, and to see the GPU an
 
 ---
 
+<a id="sec-9"></a>
+
 ## 9. Not done yet
 
 - Closing the gap between crop accuracy and pipeline accuracy (§7.6): `orb` gets 94.5% Top-1 on the 03c crops but only 59.7% on the cards `yolo_obb` finds in scenes. Next step: look at the crops the detector produces (masking of overlapping cards, rectification, covered cards).
-- `*_exhaustive` baselines on the `03c` crops: now part of the default `04a` run (50 crops each, `exhaustive.csv`), but not run yet. The 2026-12-08 full run used `live`.
+- `*_exhaustive` baselines on the `03c` crops: now part of the default `04a` run (100 crops each, `exhaustive.csv`), but not run yet. The 2026-12-08 full run used `live`.
 - A full `04b_measure_startup.py` run (5 repeats, every live model), and one with the file cache emptied between children (§7.7).
 
 Optional, out of scope for now:

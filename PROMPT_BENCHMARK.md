@@ -2,7 +2,7 @@
 
 Run the Visionborn benchmark in order. Don't stop to ask unless something fails.
 
-1. Run `uv run python scripts/04a_run_benchmark.py` in the background and wait for it to finish (about 3.5 h).
+1. Run `uv run python scripts/04a_run_benchmark.py` in the background and wait for it to finish (about 4 h).
 2. Then run `uv run python scripts/04b_measure_startup.py` (about 15 min). Don't run it at the same time as 04a.
 3. Then run `uv run python scripts/05_generate_plots.py`.
 4. Write a brief summary of the key results to `SUMMARY.md` in the repo root: identifiers.csv, pipelines.csv, exhaustive.csv, startup_cold_summary.csv, the run names and folders, and anything that failed. Keep tool calls and chat output short; the details go in `SUMMARY.md`.
