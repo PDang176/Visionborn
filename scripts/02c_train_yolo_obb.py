@@ -2,7 +2,6 @@
 
     python scripts/02c_train_yolo_obb.py                                  # yolo26n-obb, settings from configs/train.yaml
     python scripts/02c_train_yolo_obb.py --base-model models/best.pt --epochs 20   # fine-tune an existing detector
-    python scripts/02c_train_yolo_obb.py --base-model yolo26s-obb.pt --epochs 20
     python scripts/02c_train_yolo_obb.py --resume results/detector_runs/lorcana_yolo26/weights/last.pt
 
 The best weights are copied to models/best.pt (paths.yaml models.yolo_obb_weights), the weights
@@ -72,7 +71,7 @@ def main() -> None:
     parser.add_argument("--data", type=Path,
                         default=cfg.resolve_path(train_cfg["dataset_dir"]) / "lorcana_obb.yaml")
     parser.add_argument("--base-model", default=train_cfg["base_model"],
-                        help="yolo26n-obb.pt, yolo26s-obb.pt, yolo26m-obb.pt, ... or a local checkpoint")
+                        help="yolo26n-obb.pt (default) or a local checkpoint")
     parser.add_argument("--epochs", type=int, default=int(train["epochs"]),
                         help="Most passes over the train scenes (default: train.yaml)")
     parser.add_argument("--patience", type=int, default=int(train["patience"]),

@@ -230,7 +230,7 @@ Weights are stored and kept in FP32. On CUDA the forward pass runs under FP16 au
 
 ### 2.7 Tests (`tests/`)
 
-`pytest` runs **295 passed, 1 failed, 1 skipped** on this machine (2026-12-12, ~3.3 min, most of it `test_yolo_detector.py`). The failure is `test_yolo_detector.py::test_recall`: recall 0.930 against the 0.95 bar (§5). The skip is `test_real_mps_round_trip`, which needs an Apple Silicon GPU; on a Mac, `test_real_cuda_round_trip` is skipped instead.
+`pytest` runs **296 passed, 1 skipped** on this machine (2026-12-12, ~3.3 min, most of it `test_yolo_detector.py`). `test_yolo_detector.py::test_recall` failed (recall 0.930) until NMS IoU went from 0.45 to 0.70 (§5). The skip is `test_real_mps_round_trip`, which needs an Apple Silicon GPU; on a Mac, `test_real_cuda_round_trip` is skipped instead.
 
 | File | Checks |
 | --- | --- |
@@ -482,7 +482,7 @@ Builds the files described in §3, one `--index` at a time or all of them. `dino
 
 #### How it runs
 
-1. Runs YOLO26n-OBB (`models/best.pt`) on the full frame at `imgsz` 640, `conf` 0.50, NMS IoU 0.45 (`benchmark.yaml`), on the runtime device with FP16 on CUDA.
+1. Runs YOLO26n-OBB (`models/best.pt`) on the full frame at `imgsz` 640, `conf` 0.50, NMS IoU 0.70 (`benchmark.yaml`), on the runtime device with FP16 on CUDA. NMS was 0.45 until 2026-12-12: at that setting two genuinely overlapping cards (stacks, fanned hands) were often treated as one, and cards 40–55% covered were found only 69% of the time. On 300 test scenes, 0.70 raised recall from 92.8% to 99.75% (precision 99.96% → 99.89%). The 2026-12-08 results in §7.6 were measured at 0.45.
 2. Takes each box's 4 corners in full-resolution frame pixels, most confident first.
 3. Warps each to 360×503 with the same `warp_card` as `classical`, so identifiers get identical crops from either detector.
 4. Masks overlaps like `classical` (`detection/occlusion.py`).
@@ -493,7 +493,7 @@ Builds the files described in §3, one `--index` at a time or all of them. `dino
 
 **Real-camera accuracy:** the cheapest improvement is photos of your own table and playmats with no cards on them, added to `data/backgrounds/` (`paths.yaml` → `detector_training.backgrounds_dir`) before running `02b` again. Half of the scenes use a real photo as their background (the other half are synthetic), so the model sees the surfaces it will actually run on.
 
-**Scoring** (`tests/test_yolo_detector.py`, 1,500 held-out test scenes, polygon IoU ≥ 0.5): precision 0.9994, recall 0.930, mean IoU 0.938, no detections on any of the 77 card-free scenes. Recall is below the test's 0.95 bar, so that test fails; most misses are heavily covered cards.
+**Scoring** (`tests/test_yolo_detector.py`, 1,500 held-out test scenes, polygon IoU ≥ 0.5): at NMS IoU 0.70, precision 0.9986, recall 0.9961, mean IoU 0.936, no detections on any of the 77 card-free scenes (2026-12-12). At the old 0.45 it was precision 0.9994, recall 0.930, mean IoU 0.938: the misses were heavily covered cards that NMS merged with the card on top.
 
 **Time:** 55 ms median per 1024-px scene on the RTX 3060 Ti over the full run's 1,500 test scenes (p95 96 ms), including occlusion masking. Startup is 0.24 s to load plus 1.28 s for the first frame. Not yet profiled or tuned.
 
@@ -978,7 +978,6 @@ Use it to spot which identifiers disagree on real footage, and to see the GPU an
 
 Optional, out of scope for now:
 
-- `yolo_obb` recall: 0.930 on the test scenes against the test's 0.95 bar. The misses are mostly heavily covered cards.
 - `03a_capture_video.py` (empty) and real captures with ground truth. `data/eval_captures/` is empty, so nothing has been measured on real footage yet.
 - Confidence on cards missing from the catalog (an unknown card should not come back confident).
 - Running the test suite and the GPU timings on the Apple Silicon MacBook (MPS). The MPS path is covered by tests with faked backends, but not yet on real hardware.

@@ -15,7 +15,7 @@ detectors:
     aspect_ratio_tolerance: 0.15
   yolo_obb:
     conf_threshold: 0.50
-    iou_threshold: 0.45
+    iou_threshold: 0.70
     imgsz: 640
 
 # Identification hyperparameters
