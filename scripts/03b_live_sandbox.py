@@ -33,9 +33,9 @@ import platform
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import Future, ProcessPoolExecutor
 from pathlib import Path
-from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -44,10 +44,11 @@ import numpy as np
 # Make `src` importable when run as a script from any directory
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.identification.base import BaseIdentifier, IdentificationResult
-from src.detection.base import BaseDetector, DetectedCard
-# Shared with the benchmark, so the sandbox and 04 build every module the same way
+from src.detection.base import DetectedCard
+
+# Shared with the benchmark, so the sandbox and 04a build every module the same way
 from src.evaluation.harness import DETECTORS, IDENTIFIERS, build_detector, build_identifier
+from src.identification.base import BaseIdentifier, IdentificationResult
 from src.utils.config import ProjectConfig, load_project_config
 from src.utils.db import CardDatabase
 

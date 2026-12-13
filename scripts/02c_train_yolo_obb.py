@@ -32,6 +32,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import src  # noqa: F401  (sets the MPS fallback before torch is imported)
+
+# isort: split
 from src.utils.config import CONFIG_DIR, load_project_config, load_yaml
 from src.utils.device import get_device
 

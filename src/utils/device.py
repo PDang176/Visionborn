@@ -16,6 +16,8 @@ import platform
 import warnings
 from typing import Any, ContextManager
 
+import psutil
+
 # Also set in src/__init__.py, which normally runs first; repeated here in case this module is
 # loaded on its own. It only takes effect if torch has not been imported yet.
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
@@ -122,6 +124,10 @@ def get_hardware_info(device: torch.device | None = None) -> dict[str, Any]:
         "cuda_available": torch.cuda.is_available(),
         "mps_available": bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
         "mps_fallback": mps_fallback_enabled(),
+        "cpu": platform.processor() or platform.machine(),
+        "cpu_cores_physical": psutil.cpu_count(logical=False),
+        "cpu_cores_logical": psutil.cpu_count(logical=True),
+        "ram_total_gb": round(psutil.virtual_memory().total / (1024**3), 1),
     }
 
     if active_device.type == "cuda" and torch.cuda.is_available():

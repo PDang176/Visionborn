@@ -38,16 +38,33 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence,
-                    Tuple, Union)
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import cv2
 import numpy as np
 import pandas as pd
 
 from src.detection.base import BaseDetector, DetectedCard
-from src.evaluation.metrics import (MATCH_IOU, match_detections, name_rank, peak_memory_mb,
-                                    rank_of, reset_peak_memory)
+from src.evaluation.metrics import (
+    MATCH_IOU,
+    match_detections,
+    name_rank,
+    peak_memory_mb,
+    rank_of,
+    reset_peak_memory,
+)
 from src.identification.base import BaseIdentifier, IdentificationResult
 from src.utils.config import ProjectConfig, get_config
 from src.utils.corruptions import Corruptor
@@ -339,6 +356,7 @@ class Harness:
                 result, error = IdentificationResult(), f"{type(exc).__name__}: {exc}"
         predicted = [int(p) for p in result.predicted_ids]
         true_name = self._name(true_id)
+        shortlist = result.metadata.get("shortlist")  # sift / orb in shortlist mode only
         return {
             "true_id": true_id,
             "true_name": true_name,
@@ -350,6 +368,7 @@ class Harness:
             "confident": bool(result.metadata.get("confident", False)),
             "rank": rank_of(predicted, true_id),
             "name_rank": name_rank([self._name(p) for p in predicted], true_name),
+            "shortlist_rank": rank_of(shortlist, true_id) if shortlist is not None else None,
             "identify_ms": t.ms,
             "error": error,
         }
@@ -547,7 +566,7 @@ class Harness:
             todo = [src for src in sources if not (skip and skip(name, src))]
             if not todo:
                 continue
-            identifier, load_ms = build_timed(lambda: build_identifier(name, self.db, self.cfg))
+            identifier, load_ms = build_timed(functools.partial(build_identifier, name, self.db, self.cfg))
             device = model_device(identifier)
             startup: Dict[str, float] = {"load_ms": load_ms}
             try:
@@ -580,11 +599,11 @@ class Harness:
             todo = [i for i in identifier_names if not (skip and skip(det_name, i))]
             if not todo:
                 continue
-            detector, det_load_ms = build_timed(lambda: build_detector(det_name, self.cfg))
+            detector, det_load_ms = build_timed(functools.partial(build_detector, det_name, self.cfg))
             det_startup: Dict[str, float] = {"detector_load_ms": det_load_ms}
             for id_name in todo:
                 identifier, id_load_ms = (build_timed(
-                    lambda: build_identifier(id_name, self.db, self.cfg))
+                    functools.partial(build_identifier, id_name, self.db, self.cfg))
                     if id_name else (None, None))
                 device = model_device(identifier) if identifier else None
                 startup = dict(det_startup)

@@ -242,6 +242,9 @@ class FeatureIdentifier(BaseIdentifier):
         })
         if self.search == "shortlist":
             metadata["votes"] = [int(votes[v[2]]) for v in verified]
+            # Every card that reached verification, most votes first: lets the benchmark tell a
+            # miss the shortlist caused from one RANSAC caused (shortlist_rank / shortlist_recall)
+            metadata["shortlist"] = [int(self.reference_ids[pos]) for pos in candidates]
         return IdentificationResult(
             predicted_ids=[self.reference_ids[pos] for _, _, pos in verified],
             scores=[min(1.0, inliers / self.FULL_SCORE_INLIERS) for inliers, _, _ in verified],

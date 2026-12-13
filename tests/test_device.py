@@ -290,7 +290,8 @@ def test_clear_memory_none_uses_mps(monkeypatch, backend_calls):
 # ── get_hardware_info ────────────────────────────────────────────────────────
 
 BASE_KEYS = {"os", "python_version", "torch_version", "active_device", "cuda_available",
-             "mps_available", "mps_fallback"}
+             "mps_available", "mps_fallback", "cpu", "cpu_cores_physical", "cpu_cores_logical",
+             "ram_total_gb"}
 
 
 def test_hardware_info_cpu(monkeypatch):
@@ -300,6 +301,14 @@ def test_hardware_info_cpu(monkeypatch):
     assert info["active_device"] == "cpu"
     assert info["cuda_available"] is False and info["mps_available"] is False
     assert info["torch_version"] == torch.__version__
+
+
+def test_hardware_info_host_specs():
+    """CPU cores and total RAM come from psutil, for every device."""
+    info = get_hardware_info(torch.device("cpu"))
+    assert info["cpu"]
+    assert info["cpu_cores_logical"] >= (info["cpu_cores_physical"] or 1) >= 1
+    assert info["ram_total_gb"] > 0
 
 
 def test_hardware_info_defaults_to_get_device(monkeypatch):

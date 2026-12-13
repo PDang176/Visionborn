@@ -27,8 +27,8 @@ if __name__ == "__main__":  # library module: import it, don't run it
 
 import math
 import random
-from pathlib import Path
 from dataclasses import dataclass, fields, replace
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import cv2

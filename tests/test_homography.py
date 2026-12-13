@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import src  # noqa: F401  (keep above every other project / third-party import)
 
+# isort: split
+
 import itertools  # noqa: E402
 
 import cv2  # noqa: E402

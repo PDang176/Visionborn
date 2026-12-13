@@ -7,8 +7,13 @@ import numpy as np
 import pytest
 
 from src.utils.config import load_project_config
-from src.utils.corruptions import (OCCLUSION_KINDS, CorruptionSettings, Corruptor,
-                                   DegradeProfile, sweep_levels)
+from src.utils.corruptions import (
+    OCCLUSION_KINDS,
+    CorruptionSettings,
+    Corruptor,
+    DegradeProfile,
+    sweep_levels,
+)
 
 # The shared corruption.yaml values; tilt, covering and glare on, as for card crops (03c)
 SETTINGS = CorruptionSettings.load()

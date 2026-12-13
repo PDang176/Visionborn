@@ -55,8 +55,9 @@ Visionborn/
 │   ├── 03a_capture_video.py  # Record USB / iPhone 16 evaluation clips + ground truth (empty, optional)
 │   ├── 03b_live_sandbox.py   # Live camera / still-image debugger for detectors & identifiers
 │   ├── 03c_generate_corrupted_cards.py  # Corrupted card crops for identifier-only tests
-│   ├── 04_run_benchmark.py   # Benchmark identifiers (+ sweeps) and detector x identifier pipelines: startup, latency, accuracy
-│   └── 05_generate_plots.py  # Accuracy/latency, sweep & start-up charts from a benchmark run
+│   ├── 04a_run_benchmark.py  # Benchmark identifiers (+ sweeps) and detector x identifier pipelines: startup, latency, accuracy, per-corruption Top-1
+│   ├── 04b_measure_startup.py # Cold startup & RAM per model, each in a fresh process, repeated (CPU vs. GPU)
+│   └── 05_generate_plots.py  # Charts from 04a & 04b: accuracy (Top-1/5), latency, sweeps, start-up, memory
 │
 ├── src/                      # Core modular Python package
 │   ├── __init__.py           # Sets the MPS fallback & fixes the macOS OpenMP clash before torch loads
@@ -116,7 +117,7 @@ Visionborn/
 │                             # models/ (but *.onnx & *.pt), bulky results
 ├── BREAKDOWN.md              # Per-pipeline walkthrough, artifacts & measured speed/accuracy
 ├── pyproject.toml            # Package metadata, dependencies (Python >= 3.14), dev group,
-│                             # uv CUDA torch index (Windows) & pytest config
+│                             # uv CUDA torch index (Windows), pytest & ruff config
 ├── uv.lock                   # Exact versions for every platform (commit it; `uv sync` installs from it)
 └── README.md                 # Project description & uv setup
 ```

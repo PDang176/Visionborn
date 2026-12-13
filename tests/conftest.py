@@ -6,6 +6,8 @@ from __future__ import annotations
 # links faiss's OpenMP runtime to torch's, which must happen before faiss loads.
 import src  # noqa: F401  (keep above every other project / third-party import)
 
+# isort: split
+
 import json  # noqa: E402
 import sqlite3  # noqa: E402
 from pathlib import Path  # noqa: E402

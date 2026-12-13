@@ -1,19 +1,21 @@
 """Benchmark every identifier and detector + identifier pipeline on identical inputs.
 
-    python scripts/04_run_benchmark.py                                  # the full run
-    python scripts/04_run_benchmark.py --limit 200 --scene-limit 100    # quick smoke run
-    python scripts/04_run_benchmark.py --source corrupted_cards --identifiers phash,dinov3 --sweep blur
-    python scripts/04_run_benchmark.py --source scenes --detectors yolo_obb --pipeline-identifiers none,dinov3
-    python scripts/04_run_benchmark.py --run-name full_1208 --resume    # carry on after a crash / Ctrl-C
-    python scripts/04_run_benchmark.py --run-name full_1208 --summarize-only
-    python scripts/04_run_benchmark.py --dry-run                        # print the plan, run nothing
+    python scripts/04a_run_benchmark.py                                  # the full run
+    python scripts/04a_run_benchmark.py --limit 200 --scene-limit 100    # quick smoke run
+    python scripts/04a_run_benchmark.py --source corrupted_cards --identifiers phash,dinov3 --sweep blur
+    python scripts/04a_run_benchmark.py --source scenes --detectors yolo_obb --pipeline-identifiers none,dinov3
+    python scripts/04a_run_benchmark.py --run-name full_1208 --resume    # carry on after a crash / Ctrl-C
+    python scripts/04a_run_benchmark.py --run-name full_1208 --summarize-only
+    python scripts/04a_run_benchmark.py --dry-run                        # print the plan, run nothing
 
 What runs (src/evaluation/harness.py does the work, one model in memory at a time):
 
   1. Identifiers on scripts/03c's corrupted crops (--source corrupted_cards).
-     --identifiers: "live" (default: every identifier fast enough for live use), "all" (adds
-     orb_exhaustive / sift_exhaustive, at seconds per card: they get --exhaustive-limit crops and
-     --exhaustive-warmup warm-up calls), or a comma list.
+     --identifiers: "all" (default), "live" (only those fast enough for live use: drops
+     orb_exhaustive / sift_exhaustive), or a comma list. The *_exhaustive baselines take seconds
+     per card, so they get only the first --exhaustive-limit crops (default 50) and
+     --exhaustive-warmup warm-up calls; exhaustive.csv compares each with its shortlist version
+     on exactly those crops.
   2. The same crops at every benchmark.yaml corruption_sweeps level (--sweep, default all four:
      blur, tilt, glare, occlusion; level 0 is the plain run). Each model is loaded once for
      its plain run and all its sweep levels. --sweep-identifiers defaults to the identifiers
@@ -32,6 +34,8 @@ Every run measures, per model:
                     for pipelines, the whole frame).
   * accuracy:       Top-1 / Top-5 by exact printing and by card name, the `confident` flag's
                     coverage / precision / recall, and confident calls on non-cards.
+  * per corruption: Top-1 on the plain crops split by the corruptions 03c drew for each one
+                    (its labels.csv), raw and adjusted for the other corruptions on the crop.
   * detection:      precision, recall, mean IoU, false detections on card-free scenes.
   * peak GPU memory.
 
@@ -41,6 +45,11 @@ Output (paths.yaml evaluation.*, one folder per --run-name, default the start ti
         identifiers.csv     identifier only, plain crops: accuracy, warm latency, startup, memory
         sweeps.csv          accuracy and latency per identifier, corruption and level (long)
         sweeps_top1.csv     Top-1 per identifier (rows) x corruption level (columns)
+        sweeps_top5.csv     the same for Top-5
+        exhaustive.csv      sift / orb shortlist vs. their *_exhaustive baseline on the same
+                            crops: Top-1, agreement, who got which card right, speed-up
+        corruptions.csv     Top-1 per identifier and 03c corruption: with / without, raw
+                            difference, effect adjusted for the crop's other corruptions
         detectors.csv       detector alone: precision, recall, IoU, detect latency, startup
         pipelines.csv       detector + identifier: end-to-end and found-card accuracy, detect /
                             identify / total ms per frame, end-to-end fps, startup, memory
@@ -71,9 +80,23 @@ from tqdm import tqdm
 # Make `src` importable when run as a script from any directory
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.evaluation.harness import (DETECTORS, IDENTIFIERS, CropSample, Harness,  # noqa: E402
-                                    RunResult, load_corrupted_cards, load_scenes, sweep)
-from src.evaluation.metrics import detection_summary, identification_summary  # noqa: E402
+from src.evaluation.harness import (  # noqa: E402
+    DETECTORS,
+    IDENTIFIERS,
+    CropSample,
+    Harness,
+    RunResult,
+    load_corrupted_cards,
+    load_scenes,
+    sweep,
+)
+from src.evaluation.metrics import (  # noqa: E402
+    corruption_summary,
+    detection_summary,
+    identification_summary,
+    mean_ci,
+    ratio_ci,
+)
 from src.utils.config import get_config  # noqa: E402
 from src.utils.corruptions import sweep_levels  # noqa: E402
 from src.utils.db import CardDatabase  # noqa: E402
@@ -108,8 +131,9 @@ def parse_args() -> argparse.Namespace:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--source", choices=["all", "corrupted_cards", "scenes"], default="all",
                    help="crops for identifiers alone, scenes for detector + identifier, or both")
-    p.add_argument("--identifiers", default="live",
-                   help="identifiers on the crops: live (default), all, or a comma list")
+    p.add_argument("--identifiers", default="all",
+                   help="identifiers on the crops: all (default), live (drops *_exhaustive), or "
+                        "a comma list")
     p.add_argument("--sweep", default="all",
                    help="corruption sweeps: all (default), none, or a comma list of "
                         "blur,tilt,glare,occlusion")
@@ -126,8 +150,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--scene-limit", type=int, default=None, help="use only the first N scenes")
     p.add_argument("--warmup", type=int, default=None,
                    help="untimed passes before timing (default benchmark.yaml warmup_frames)")
-    p.add_argument("--exhaustive-limit", type=int, default=100,
-                   help="crops for *_exhaustive identifiers (default 100; they take seconds each)")
+    p.add_argument("--exhaustive-limit", type=int, default=50,
+                   help="crops for *_exhaustive identifiers (default 50; they take seconds each)")
     p.add_argument("--exhaustive-warmup", type=int, default=1,
                    help="warm-up calls for *_exhaustive identifiers (default 1)")
     p.add_argument("--seed", type=int, default=0, help="sweep corruption seed (default 0)")
@@ -371,7 +395,7 @@ def identifier_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
         m = r["meta"]
         if m["kind"] != "identifier" or m["source"] != PLAIN_SOURCE or r["cards"].empty:
             continue
-        row = identification_summary(r["cards"], group_by=("identifier",)).iloc[0].to_dict()
+        row = identification_summary(r["cards"], group_by=("identifier",), ci=True).iloc[0].to_dict()
         row.update({
             "device": _device(m),
             "mean_ms": _stat(m, "identify", "mean_ms"),
@@ -384,9 +408,12 @@ def identifier_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
         rows.append(row)
     if not rows:
         return pd.DataFrame()
-    cols = ["identifier", "device", "n", "top1", "top5", "name_top1", "name_top5", "coverage",
-            "conf_precision", "conf_recall", "median_ms", "p95_ms", "mean_ms", "fps", "load_ms",
-            "first_call_ms", "startup_ms", "peak_gpu_mb", "errors"]
+    cols = ["identifier", "device", "n", "top1", "top1_lo", "top1_hi", "top5", "top5_lo",
+            "top5_hi", "name_top1",
+            "name_top1_lo", "name_top1_hi", "name_top5", "coverage", "conf_precision",
+            "conf_recall", "shortlist_recall",
+            "miss_not_shortlisted", "miss_after_shortlist", "median_ms", "p95_ms", "mean_ms",
+            "fps", "load_ms", "first_call_ms", "startup_ms", "peak_gpu_mb", "errors"]
     df = pd.DataFrame(rows)
     return df[[c for c in cols if c in df]].sort_values(["top1", "median_ms"],
                                                         ascending=[False, True])
@@ -396,7 +423,7 @@ def sweep_tables(runs: List[Dict[str, Any]]) -> tuple:
     swept = [r for r in runs if r["meta"]["kind"] == "identifier"
              and r["meta"]["source"].startswith("sweep_") and not r["cards"].empty]
     if not swept:
-        return pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     cards = pd.concat([r["cards"] for r in swept], ignore_index=True)
     # Level 0 of every sweep is the plain run of the same crops
     plain = [r["cards"] for r in runs if r["meta"]["kind"] == "identifier"
@@ -405,13 +432,92 @@ def sweep_tables(runs: List[Dict[str, Any]]) -> tuple:
     for kind in cards["corruption"].dropna().unique():
         for df in plain:
             cards = pd.concat([cards, df.assign(corruption=kind, level=0.0)], ignore_index=True)
-    long = identification_summary(cards, group_by=("identifier", "corruption", "level"))
-    long = long[["identifier", "corruption", "level", "n", "top1", "top5", "name_top1",
-                 "coverage", "conf_precision", "median_ms", "p95_ms"]]
-    wide = long.assign(column=long["corruption"] + "_" + long["level"].map("{:g}".format))
-    order = list(dict.fromkeys(wide.sort_values(["corruption", "level"])["column"]))
-    wide = wide.pivot(index="identifier", columns="column", values="top1")[order].reset_index()
-    return long, wide
+    long = identification_summary(cards, group_by=("identifier", "corruption", "level"), ci=True)
+    long = long[[c for c in ["identifier", "corruption", "level", "n", "top1", "top1_lo",
+                             "top1_hi", "top5", "top5_lo", "top5_hi", "name_top1",
+                             "shortlist_recall", "coverage",
+                             "conf_precision", "median_ms", "p95_ms"] if c in long]]
+    labelled = long.assign(column=long["corruption"] + "_" + long["level"].map("{:g}".format))
+    order = list(dict.fromkeys(labelled.sort_values(["corruption", "level"])["column"]))
+    wide = {metric: labelled.pivot(index="identifier", columns="column", values=metric)[order]
+            .reset_index() for metric in ("top1", "top5")}
+    return long, wide["top1"], wide["top5"]
+
+
+def exhaustive_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
+    """Each *_exhaustive baseline vs. its shortlist identifier, on the same plain crops.
+
+    The baseline only runs on the first --exhaustive-limit crops, so the shortlist run's rows are
+    cut down to exactly those crops (matched by file name) before anything is compared.
+    """
+    plain = {r["meta"]["identifier"]: r["cards"] for r in runs
+             if r["meta"]["kind"] == "identifier" and r["meta"]["source"] == PLAIN_SOURCE
+             and not r["cards"].empty}
+    rows = []
+    for name, slow in plain.items():
+        fast_name = name.removesuffix("_exhaustive")
+        if fast_name == name or fast_name not in plain:
+            continue
+        slow = slow[slow["true_id"].notna()].astype({"sample": str})
+        fast = plain[fast_name]
+        fast = fast[fast["true_id"].notna()].astype({"sample": str})
+        fast = fast[fast["sample"].isin(set(slow["sample"]))]
+        both = slow.merge(fast, on="sample", suffixes=("_ex", "_sl"))
+        if both.empty:
+            continue
+        ex_right = pd.to_numeric(both["rank_ex"], errors="coerce").fillna(-1) == 0
+        sl_right = pd.to_numeric(both["rank_sl"], errors="coerce").fillna(-1) == 0
+        s = identification_summary(fast[fast["sample"].isin(both["sample"])], ("identifier",)).iloc[0]
+        e = identification_summary(slow[slow["sample"].isin(both["sample"])], ("identifier",)).iloc[0]
+        rows.append({
+            "identifier": fast_name, "baseline": name, "n": len(both),
+            "shortlist_top1": s["top1"], "exhaustive_top1": e["top1"],
+            "top1_diff": e["top1"] - s["top1"],
+            # paired: both versions on the same crops, so resample crops, not each run alone
+            **dict(zip(("top1_diff_lo", "top1_diff_hi"),
+                       mean_ci(ex_right.to_numpy(float) - sl_right.to_numpy(float)))),
+            "shortlist_name_top1": s["name_top1"], "exhaustive_name_top1": e["name_top1"],
+            "same_top1": float((both["top1_id_ex"].astype(str) == both["top1_id_sl"].astype(str)).mean()),
+            "only_exhaustive_right": int((ex_right & ~sl_right).sum()),
+            "only_shortlist_right": int((sl_right & ~ex_right).sum()),
+            "shortlist_median_ms": s["median_ms"], "exhaustive_median_ms": e["median_ms"],
+            "speedup": e["median_ms"] / s["median_ms"] if s["median_ms"] else float("nan"),
+        })
+    return pd.DataFrame(rows)
+
+
+def corruption_labels_path() -> Path:
+    """scripts/03c's labels.csv: the file name, card id and corruptions of every plain crop."""
+    return get_config().path("identification_testing", "corrupted_cards_dir") / "labels.csv"
+
+
+def corruption_table(runs: List[Dict[str, Any]], labels_path: Optional[Path] = None) -> pd.DataFrame:
+    """Top-1 per identifier and 03c corruption on the plain crops (metrics.corruption_summary).
+
+    Each identifier run's card rows are joined to labels.csv on the crop file name. If a joined
+    row's card id disagrees with labels.csv, the crops were regenerated after the run: the table
+    is skipped rather than pairing results with the wrong corruptions.
+    """
+    plain = [r["cards"] for r in runs if r["meta"]["kind"] == "identifier"
+             and r["meta"]["source"] == PLAIN_SOURCE and not r["cards"].empty]
+    labels_path = Path(labels_path) if labels_path else corruption_labels_path()
+    if not plain or not labels_path.is_file():
+        return pd.DataFrame()
+    labels = pd.read_csv(labels_path, dtype={"file": str, "corruptions": str})
+    cards = pd.concat(plain, ignore_index=True)
+    cards = cards[cards["true_id"].notna()].astype({"sample": str})
+    joined = cards.merge(labels[["file", "card_id", "corruptions"]], how="left",
+                         left_on="sample", right_on="file", validate="many_to_one")
+    unmatched = int(joined["file"].isna().sum())
+    mismatched = int((joined["file"].notna()
+                      & (pd.to_numeric(joined["card_id"], errors="coerce")
+                         != pd.to_numeric(joined["true_id"], errors="coerce"))).sum())
+    if unmatched or mismatched:
+        print(f"Skipping corruptions.csv: {unmatched} crops missing from {labels_path} and "
+              f"{mismatched} with a different card id (were the 03c crops regenerated after "
+              "this run?)")
+        return pd.DataFrame()
+    return corruption_summary(joined, group_by=("identifier",))
 
 
 def _detector_runs(runs: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -429,9 +535,9 @@ def _detector_runs(runs: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
 
 def detector_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
     rows = []
-    for det, r in _detector_runs(runs).items():
+    for r in _detector_runs(runs).values():
         m = r["meta"]
-        row = detection_summary(r["frames"], r["cards"], group_by=("detector",)).iloc[0].to_dict()
+        row = detection_summary(r["frames"], r["cards"], group_by=("detector",), ci=True).iloc[0].to_dict()
         row.update({
             "device": _device(m),
             "load_ms": _startup(m, "detector_load_ms"),
@@ -449,7 +555,7 @@ def pipeline_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
         m, cards, frames = r["meta"], r["cards"], r["frames"]
         if m["kind"] != "pipeline" or m["identifier"] is None or frames.empty:
             continue
-        e2e = identification_summary(cards, group_by=("pipeline",)).iloc[0]
+        e2e = identification_summary(cards, group_by=("pipeline",), ci=True, cluster="sample").iloc[0]
         found = cards[cards["matched"].fillna(False).astype(bool)]
         found_top1 = (identification_summary(found, group_by=("pipeline",)).iloc[0]["top1"]
                       if not found.empty else float("nan"))
@@ -463,8 +569,13 @@ def pipeline_table(runs: List[Dict[str, Any]]) -> pd.DataFrame:
             "frames": len(frames),
             "cards": n_gt,
             "recall": frames["n_matched"].sum() / n_gt if n_gt else float("nan"),
+            **dict(zip(("recall_lo", "recall_hi"), ratio_ci(frames["n_matched"], frames["n_gt"]))),
             "e2e_top1": e2e["top1"],          # labelled cards found AND named right
+            "e2e_top1_lo": e2e["top1_lo"],    # error bars resample whole scenes
+            "e2e_top1_hi": e2e["top1_hi"],
             "e2e_top5": e2e["top5"],
+            "e2e_top5_lo": e2e.get("top5_lo"),
+            "e2e_top5_hi": e2e.get("top5_hi"),
             "e2e_name_top1": e2e["name_top1"],
             "found_top1": found_top1,         # of the cards the detector found
             "conf_precision": e2e["conf_precision"],
@@ -544,8 +655,10 @@ def summarize(raw_dir: Path, out_dir: Path, args: argparse.Namespace) -> None:
         "pipelines": pipeline_table(runs),
         "startup": startup_table(runs),
         "latency": latency_table(runs),
+        "corruptions": corruption_table(runs),
+        "exhaustive": exhaustive_table(runs),
     }
-    tables["sweeps"], tables["sweeps_top1"] = sweep_tables(runs)
+    tables["sweeps"], tables["sweeps_top1"], tables["sweeps_top5"] = sweep_tables(runs)
     for name, df in tables.items():
         if not df.empty:
             df.to_csv(out_dir / f"{name}.csv", index=False)
@@ -561,9 +674,8 @@ def summarize(raw_dir: Path, out_dir: Path, args: argparse.Namespace) -> None:
     }, indent=2, default=str), encoding="utf-8")
 
     show = {
-        "identifiers": ["identifier", "device", "n", "top1", "top5", "name_top1",
-                        "conf_precision", "median_ms", "p95_ms", "fps", "load_ms",
-                        "first_call_ms", "peak_gpu_mb"],
+        "identifiers": ["identifier", "device", "n", "top1", "top1_lo", "top1_hi", "name_top1",
+                        "conf_precision", "shortlist_recall", "median_ms", "p95_ms", "load_ms", "peak_gpu_mb"],
         "detectors": ["detector", "device", "frames", "precision", "recall", "mean_iou",
                       "empty_with_detections", "median_ms", "p95_ms", "fps", "load_ms",
                       "first_call_ms"],
@@ -573,6 +685,12 @@ def summarize(raw_dir: Path, out_dir: Path, args: argparse.Namespace) -> None:
         "startup": ["kind", "model", "device", "load_ms", "first_call_ms", "warm_median_ms",
                     "cold_vs_warm"],
         "sweeps_top1": None,
+        "sweeps_top5": None,
+        "exhaustive": ["identifier", "n", "shortlist_top1", "exhaustive_top1", "same_top1",
+                       "only_exhaustive_right", "only_shortlist_right", "shortlist_median_ms",
+                       "exhaustive_median_ms", "speedup"],
+        "corruptions": ["identifier", "corruption", "n_with", "top1_with", "top1_without",
+                        "raw_diff", "adjusted_effect"],
     }
     with pd.option_context("display.width", 200, "display.max_columns", 30,
                            "display.float_format", "{:,.3f}".format):
@@ -602,7 +720,7 @@ def main() -> None:
             run(args, db, raw_dir)
         except KeyboardInterrupt:
             print(f"\nInterrupted. Finished runs are saved; carry on with:\n"
-                  f"  python scripts/04_run_benchmark.py --run-name {args.run_name} --resume")
+                  f"  python scripts/04a_run_benchmark.py --run-name {args.run_name} --resume")
             sys.exit(130)
         if args.dry_run:
             if not any(raw_dir.iterdir()):

@@ -39,13 +39,14 @@ dependencies = [
     "pandas>=2.3.3",
     "scipy>=1.16.1",
     "matplotlib>=3.10.5",
-    "seaborn>=0.13.2",
+    "psutil>=7.2.2",
 ]
 
 # Installed by `uv sync` by default; skip with `uv sync --no-dev`
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
+    "ruff>=0.17.7",
 ]
 
 # Windows: CUDA torch builds. torch 2.15 is only published for cu132 (cu126/cu130 stop at
@@ -67,3 +68,19 @@ include = ["src*"]
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-v"
+
+# `uv run ruff check` (dev group). Bugs and dead code only, not house style: lines may run past
+# 100 where splitting would hurt, and typing.Dict / List are still accepted alongside dict / list.
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+extend-exclude = ["models/radio"]  # NVlabs' remote-code modules, shipped as downloaded
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B"]
+# E501 long lines; E731 lambdas in tests; E741 `l` is the LAB lightness channel;
+# B905 zip(strict=) everywhere would be churn, not a fix
+ignore = ["E501", "E731", "E741", "B905"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]

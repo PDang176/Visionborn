@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import src  # noqa: F401  (keep above every other project / third-party import)
 
+# isort: split
+
 import copy  # noqa: E402
 import os  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402

@@ -1,5 +1,5 @@
-"""Scoring for the benchmark: Top-k accuracy, confidence calibration, detector matching,
-latency and GPU memory.
+"""Scoring for the benchmark: Top-k accuracy, confidence calibration, confidence thresholds,
+accuracy per corruption, detector matching, bootstrap error bars, latency and GPU memory.
 
 The harness (src/evaluation/harness.py) logs raw rows; everything here turns them into numbers.
 Accuracy is counted two ways, since reprints share a name (and often the art):
@@ -15,7 +15,8 @@ if __name__ == "__main__":  # library module: import it, don't run it
     raise SystemExit("src/evaluation/metrics.py is a library module and can't be run on its own. "
                      "Import it (from src.evaluation.metrics import ...) or run a script in scripts/.")
 
-from typing import Dict, List, Optional, Sequence, Tuple
+import functools
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -24,6 +25,57 @@ import pandas as pd
 from src.utils.timer import latency_stats
 
 MATCH_IOU = 0.5  # polygon IoU for a detection to count as finding a labelled card
+BOOTSTRAP_SAMPLES = 1000  # resamples behind every *_lo / *_hi error bar
+CI_LEVEL = 0.95           # error bars cover the middle 95% of resampled results
+
+
+# ==============================================================================
+# Error bars
+# ==============================================================================
+
+def bootstrap_ci(stat: Callable[[np.ndarray], object], n: int,
+                 clusters: Optional[Sequence] = None, n_boot: int = BOOTSTRAP_SAMPLES,
+                 level: float = CI_LEVEL, seed: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+    """Percentile bootstrap: (lo, hi) of stat over n_boot resamples of the n rows.
+
+    stat gets an array of row indices (with repeats) and returns a number or a 1-D array.
+    clusters: one label per row; whole clusters are resampled together, for rows that aren't
+    independent (e.g. every card of one scene). The seed is fixed, so tables are reproducible.
+    """
+    if n == 0:
+        return np.array(np.nan), np.array(np.nan)
+    rng = np.random.default_rng(seed)
+    if clusters is None:
+        draws = (rng.integers(0, n, n) for _ in range(n_boot))
+    else:
+        labels = pd.Series(np.asarray(clusters))
+        groups = [np.asarray(ix) for ix in labels.groupby(labels, sort=False).indices.values()]
+        k = len(groups)
+        draws = (np.concatenate([groups[g] for g in rng.integers(0, k, k)]) for _ in range(n_boot))
+    values = np.array([np.asarray(stat(ix), dtype=np.float64) for ix in draws])
+    tail = (1 - level) / 2 * 100
+    with np.errstate(invalid="ignore"):
+        lo, hi = np.nanpercentile(values, [tail, 100 - tail], axis=0)
+    return lo, hi
+
+
+def mean_ci(values: np.ndarray, clusters: Optional[Sequence] = None) -> Tuple[float, float]:
+    """Error bar of the mean of `values` (e.g. 0/1 correct flags)."""
+    values = np.asarray(values, dtype=np.float64)
+    lo, hi = bootstrap_ci(lambda ix: values[ix].mean(), len(values), clusters)
+    return float(lo), float(hi)
+
+
+def ratio_ci(num: np.ndarray, den: np.ndarray) -> Tuple[float, float]:
+    """Error bar of sum(num) / sum(den) over rows (e.g. matched / labelled cards per frame)."""
+    num, den = np.asarray(num, np.float64), np.asarray(den, np.float64)
+
+    def stat(ix: np.ndarray) -> float:
+        d = den[ix].sum()
+        return num[ix].sum() / d if d else np.nan
+
+    lo, hi = bootstrap_ci(stat, len(num))
+    return float(lo), float(hi)
 
 
 # ==============================================================================
@@ -81,11 +133,18 @@ def confidence_stats(confident: pd.Series, correct: pd.Series) -> Dict[str, floa
 
 def identification_summary(cards: pd.DataFrame, group_by: Sequence[str] = ("pipeline",),
                            top_k: Sequence[int] = (1, 5),
-                           latency_column: str = "identify_ms") -> pd.DataFrame:
+                           latency_column: str = "identify_ms",
+                           ci: bool = False, cluster: Optional[str] = None) -> pd.DataFrame:
     """One row per group: Top-k accuracy by id and by name, confidence calibration and latency.
 
-    Rows without a true card (false-positive detections) are left out of accuracy; they are
-    negatives and only feed `fp_confident`, the share of them an identifier wrongly calls confident.
+    Rows without a true card (detections that matched no labelled card) are left out of
+    accuracy; they are negatives and only feed `fp_confident`, the share of them an identifier
+    wrongly calls confident. With a `shortlist_rank` column (sift / orb in shortlist mode),
+    `shortlist_recall` is the share of labelled rows whose true card made the shortlist.
+
+    ci adds bootstrap error bars: top1_lo / top1_hi, top5_lo / top5_hi (with 5 in top_k) and
+    name_top1_lo / name_top1_hi. cluster
+    names a column whose rows are resampled together (e.g. "sample" = the scene, for pipelines).
     """
     rows = []
     for key, group in cards.groupby(list(group_by), dropna=False, sort=True):
@@ -101,6 +160,18 @@ def identification_summary(cards: pd.DataFrame, group_by: Sequence[str] = ("pipe
         for k in top_k:
             row[f"name_top{k}"] = topk_accuracy(names, k)
         row.update(confidence_stats(labelled["confident"], ranks == 0))
+        if ci:
+            groups = labelled[cluster].to_numpy() if cluster else None
+            row["top1_lo"], row["top1_hi"] = mean_ci((ranks == 0).to_numpy(), groups)
+            if 5 in top_k:
+                row["top5_lo"], row["top5_hi"] = mean_ci(((ranks >= 0) & (ranks < 5)).to_numpy(), groups)
+            row["name_top1_lo"], row["name_top1_hi"] = mean_ci((names == 0).to_numpy(), groups)
+        if "shortlist_rank" in labelled and labelled["shortlist_rank"].notna().any():
+            shortlisted = pd.to_numeric(labelled["shortlist_rank"], errors="coerce").fillna(-1) >= 0
+            row["shortlist_recall"] = float(shortlisted.mean())
+            # Wrong Top-1s, split by where the true card was lost
+            row["miss_not_shortlisted"] = float(((ranks != 0) & ~shortlisted).mean())
+            row["miss_after_shortlist"] = float(((ranks != 0) & shortlisted).mean())
         row["n_negatives"] = len(negatives)
         row["fp_confident"] = (float(negatives["confident"].fillna(False).astype(bool).mean())
                                if len(negatives) else float("nan"))
@@ -110,6 +181,115 @@ def identification_summary(cards: pd.DataFrame, group_by: Sequence[str] = ("pipe
                         "fps": stats["fps"]})
         rows.append(row)
     return pd.DataFrame(rows)
+
+
+# ==============================================================================
+# Per corruption (03c crops each carry a random mix of corruptions)
+# ==============================================================================
+
+NO_CORRUPTION = "(none)"  # corruption-table row for crops that drew no corruption at all
+
+
+def _sigmoid(z: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
+
+
+def logistic_fit(X: np.ndarray, y: np.ndarray, ridge: float = 1e-3,
+                 max_iter: int = 100, tol: float = 1e-8) -> np.ndarray:
+    """Logistic regression coefficients by Newton's method (column 0 of X is the intercept).
+
+    A small L2 penalty on the non-intercept coefficients keeps the fit finite when a flag
+    perfectly separates right from wrong (e.g. a rare corruption whose few crops all pass).
+    """
+    X, y = np.asarray(X, np.float64), np.asarray(y, np.float64)
+    beta = np.zeros(X.shape[1])
+    penalty = np.full(X.shape[1], ridge)
+    penalty[0] = 0.0
+    for _ in range(max_iter):
+        p = _sigmoid(X @ beta)
+        grad = X.T @ (y - p) - penalty * beta
+        hess = (X * (p * (1 - p))[:, None]).T @ X + np.diag(penalty)
+        step = np.linalg.solve(hess, grad)
+        beta += step
+        if np.max(np.abs(step)) < tol:
+            break
+    return beta
+
+
+def _adjusted_effects(X: np.ndarray, beta: np.ndarray) -> np.ndarray:
+    """Average change in P(right) when each flag (X columns 1..) is switched on vs. off."""
+    out = np.empty(X.shape[1] - 1)
+    for j in range(1, X.shape[1]):
+        on, off = X.copy(), X.copy()
+        on[:, j], off[:, j] = 1.0, 0.0
+        out[j - 1] = (_sigmoid(on @ beta) - _sigmoid(off @ beta)).mean()
+    return out
+
+
+def _refit_effects(X: np.ndarray, y: np.ndarray, ix: np.ndarray) -> np.ndarray:
+    """_adjusted_effects refitted on resampled rows ix (one bootstrap draw)."""
+    return _adjusted_effects(X[ix], logistic_fit(X[ix], y[ix]))
+
+
+def corruption_summary(cards: pd.DataFrame, group_by: Sequence[str] = ("identifier",),
+                       corruption_column: str = "corruptions") -> pd.DataFrame:
+    """Top-1 (by id) per corruption, raw and adjusted for the other corruptions on the crop.
+
+    `cards` holds labelled identifier rows plus `corruption_column`: each crop's corruptions
+    joined with "+" (03c's labels.csv), empty for a clean crop. Per group and corruption:
+
+      * n_with / top1_with, n_without / top1_without: crops that have / lack the corruption.
+        raw_diff = top1_with - top1_without; confounded, since crops carry several at once.
+      * adjusted_effect: one logistic regression of Top-1 on every corruption flag, so each
+        corruption is held apart from the others. The average change in Top-1 probability
+        across all crops when that flag is switched on vs. off (e.g. -0.12 = 12 points worse).
+      * odds_ratio: exp(coefficient); below 1 means the corruption hurts.
+
+    A NO_CORRUPTION row gives Top-1 on clean crops (n_with = how many drew nothing).
+    """
+    labelled = cards[cards["true_id"].notna()]
+    rows: List[Dict[str, object]] = []
+    for key, group in labelled.groupby(list(group_by), dropna=False, sort=True):
+        key = key if isinstance(key, tuple) else (key,)
+        sets = [frozenset(c for c in str(v).split("+") if c) if isinstance(v, str) else frozenset()
+                for v in group[corruption_column]]
+        kinds = sorted(set().union(*sets)) if sets else []
+        correct = (_rank_column(group, "rank") == 0).to_numpy()
+        names = (_rank_column(group, "name_rank") == 0).to_numpy()
+        flags = np.array([[k in s for k in kinds] for s in sets], dtype=np.float64).reshape(len(sets), len(kinds))
+        X = np.column_stack([np.ones(len(sets)), flags])
+        beta = logistic_fit(X, correct) if len(sets) else np.zeros(1)
+
+        effect_lo, effect_hi = (bootstrap_ci(functools.partial(_refit_effects, X, correct), len(sets))
+                                if kinds and len(sets)
+                                else (np.full(len(kinds), np.nan), np.full(len(kinds), np.nan)))
+
+        base = dict(zip(group_by, key))
+        clean = np.array([not s for s in sets], dtype=bool)
+        rows.append({**base, "corruption": NO_CORRUPTION, "n_with": int(clean.sum()),
+                     "top1_with": float(correct[clean].mean()) if clean.any() else float("nan"),
+                     "name_top1_with": float(names[clean].mean()) if clean.any() else float("nan")})
+        for j, kind in enumerate(kinds):
+            has = flags[:, j].astype(bool)
+            on, off = X.copy(), X.copy()
+            on[:, j + 1], off[:, j + 1] = 1.0, 0.0
+            top1_with = float(correct[has].mean()) if has.any() else float("nan")
+            top1_without = float(correct[~has].mean()) if (~has).any() else float("nan")
+            rows.append({**base, "corruption": kind,
+                         "n_with": int(has.sum()), "n_without": int((~has).sum()),
+                         "top1_with": top1_with, "top1_without": top1_without,
+                         "raw_diff": top1_with - top1_without,
+                         "adjusted_effect": float((_sigmoid(on @ beta) - _sigmoid(off @ beta)).mean()),
+                         "adjusted_effect_lo": float(effect_lo[j]),
+                         "adjusted_effect_hi": float(effect_hi[j]),
+                         "odds_ratio": float(np.exp(beta[j + 1])),
+                         "name_top1_with": float(names[has].mean()) if has.any() else float("nan"),
+                         "name_top1_without": float(names[~has].mean()) if (~has).any() else float("nan")})
+    cols = list(group_by) + ["corruption", "n_with", "n_without", "top1_with", "top1_without",
+                             "raw_diff", "adjusted_effect", "adjusted_effect_lo",
+                             "adjusted_effect_hi", "odds_ratio", "name_top1_with",
+                             "name_top1_without"]
+    return pd.DataFrame(rows, columns=cols).astype({"n_with": "Int64", "n_without": "Int64"})
 
 
 # ==============================================================================
@@ -143,9 +323,10 @@ def match_detections(preds: Sequence[np.ndarray], gts: Sequence[np.ndarray],
 
 
 def detection_summary(frames: pd.DataFrame, cards: pd.DataFrame,
-                      group_by: Sequence[str] = ("detector",)) -> pd.DataFrame:
+                      group_by: Sequence[str] = ("detector",), ci: bool = False) -> pd.DataFrame:
     """One row per group: precision, recall, mean IoU of found cards, false detections on
-    card-free scenes, and detector latency per frame."""
+    card-free scenes, and detector latency per frame. ci adds bootstrap error bars on precision
+    and recall, resampling whole frames."""
     rows = []
     for key, group in frames.groupby(list(group_by), dropna=False, sort=True):
         key = key if isinstance(key, tuple) else (key,)
@@ -170,6 +351,9 @@ def detection_summary(frames: pd.DataFrame, cards: pd.DataFrame,
             "p95_ms": stats["p95_ms"],
             "fps": stats["fps"],
         })
+        if ci:
+            row["precision_lo"], row["precision_hi"] = ratio_ci(group["n_matched"], group["n_det"])
+            row["recall_lo"], row["recall_hi"] = ratio_ci(group["n_matched"], group["n_gt"])
         rows.append(row)
     return pd.DataFrame(rows)
 
